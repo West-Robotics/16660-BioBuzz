@@ -161,6 +161,37 @@ stroke→confirm timing, then prints suggested `ROBOT_SPEED_CM_PER_SEC`,
 python3 planner_fit.py ../blackbox
 ```
 
+### `hsv_auto_calibrate.py` — optimal ball ranges with one command
+
+The auto version of `hsv_calibrator.py`: no sliders, no eyeballing. Give it a
+camera, a video, an image folder, or a Black Box session and it samples the
+ball's pixels, computes robust percentile bounds (2nd–98th, with a minimum
+span so a flat sample can't produce a dead range), validates coverage, and
+prints paste-ready Kotlin for `globals.kt`:
+
+```bash
+# live camera — click the ball ~6 times, press q when done:
+python3 hsv_auto_calibrate.py --camera 0 --target Pollen --clicks 6
+
+# Black Box session (uses the frames nearest each confirmed ball_collected
+# event, refines the globals.kt seed over two passes):
+python3 hsv_auto_calibrate.py ../blackbox/teleop_1234 --target Pollen
+
+# video / image folder / custom seed; red automatically gets its wrap pair:
+python3 hsv_auto_calibrate.py field_video.mp4 --target "Nectar Blue"
+python3 hsv_auto_calibrate.py frames/ --target "Nectar Red" \
+    --seed "0 100 100 12 255 255" --preview out/
+
+# sanity-check the result: preview PNGs show the mask in green
+python3 hsv_auto_calibrate.py frames/ --target Pollen --preview out/
+```
+
+Targets: `Pollen`, `Nectar Blue`, `Nectar Red` (emits both
+`NECTAR_RED_HSV_RANGE` and `NECTAR_RED_WRAP_HSV_RANGE`), `Flower Green`,
+`Robot Dark`. Every run also saves into `hsv_presets.json` so
+`flywheel_analyzer.py --preset` can reuse it. Coverage is reported — below
+95% means re-run with more clicks/frames or a looser `--seed`.
+
 ### `hsv_autotune.py` — color ranges learned from confirmed pickups
 
 Opens the FRONT frames nearest each confirmed `ball_collected` event, runs
