@@ -967,13 +967,14 @@ class DrivetrainSetupOpMode : LinearOpMode() {
                 for (i in 0..3) {
                     val ticks = after[i] - base[i]
                     val expectedSign = if (i == 1 || i == 3) "-" else "+" // FR/BR face backward
+                    val revPercent = kotlin.math.abs(ticks).toDouble() /
+                        DrivetrainSpec.driveTicksPerWheelRev * 100.0
+                    val signedTicks = if (ticks >= 0) "+$ticks" else ticks.toString()
                     telemetry.addData(
                         "${names[i]} spin",
-                        "%+d ticks (%s fwd expected; ~%.0f%% of %.0f t/rev)".format(
-                            ticks, expectedSign,
-                            kotlin.math.abs(ticks).toDouble() / DrivetrainSpec.driveTicksPerWheelRev * 100.0,
-                            DrivetrainSpec.driveTicksPerWheelRev,
-                        ),
+                        "$signedTicks ticks ($expectedSign fwd expected; " +
+                            "~${String.format(Locale.US, "%.0f", revPercent)}% of " +
+                            "${String.format(Locale.US, "%.0f", DrivetrainSpec.driveTicksPerWheelRev)} t/rev)",
                     )
                 }
                 telemetry.update()
