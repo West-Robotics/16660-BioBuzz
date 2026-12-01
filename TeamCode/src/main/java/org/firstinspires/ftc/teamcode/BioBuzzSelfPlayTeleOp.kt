@@ -40,6 +40,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
     private lateinit var hive: HiveScoring
     private lateinit var ballLocator: BallLocator
     private lateinit var intake: Intake
+    private lateinit var pickupSensor: PickupCurrentSensor
     private lateinit var flywheel: FlyWheel
     private val world = WorldModel()
     private val planner = StrategicPlanner()
@@ -48,7 +49,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
     // ---- match state ----
     private var ballsHeld = 0
-    private val pickupConfirmation = SelfPlayPickupConfirmation(PICKUP_SETTLE_MS)
+    private val terminalPickup = TerminalPickupController()
     private val flowerPull = SelfPlayFlowerPull(reverseDurationNanos = 1_000_000_000L)
 
     // loader fire cycle (behavior-based: advances one tick at a time)
@@ -135,6 +136,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
         )
         hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId)
         intake = Intake()
+        pickupSensor = PickupCurrentSensor(intake)
         flywheel = FlyWheel()
         loader = Loader().also { it.home() }
         jamGuard = IntakeJamGuard(intake)
@@ -211,7 +213,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 val deadman = gamepad1.left_trigger > 0.5
                 val tipping = tiltGuard?.isTipping() ?: false
                 if (!deadman || tipping) {
-                    pickupConfirmation.resetApproach()
+                    terminalPickup.resetApproach()
                     flowerPull.reset()
                     drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
                     intake.stop()
@@ -293,35 +295,48 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
         // Changing behavior cancels only the current approach, never the
         // record of tracks that have already been counted.
-        if (d.action != PlannerAction.COLLECT_BALL) pickupConfirmation.resetApproach()
+        if (d.action != PlannerAction.COLLECT_BALL) terminalPickup.resetApproach()
         if (d.action != PlannerAction.USE_FLOWER) flowerPull.reset()
 
         when (d.action) {
             PlannerAction.COLLECT_BALL -> {
-                // Steer toward the REMEMBERED field position — works even when
-                // the ball is out of view (that's the memory advantage).
-                drive.setDrivePowers(steerTo(d.targetFieldXcm, d.targetFieldYcm, px, py, h))
-
-                val jam = jamGuard?.update(spinning = true)
-                if (jam == IntakeJamGuard.State.JAMMED) {
-                    BlackBox.log("record" to "jam", "state" to "JAMMED")
-                    // give the pickup a rest: stop intake until the guard resets
-                }
-
-                // Pickup confirmation is latched to the planner track: one
-                // continuously visible ball can never fill the virtual hopper.
-                val live = ballLocator.nearestBall()
-                val pickedUp = pickupConfirmation.update(
-                    targetId = d.targetId,
-                    closeEnough = live != null && live.distanceCm <= PICKUP_CONFIRM_CM,
-                    nowNanos = now,
-                )
-                if (pickedUp) {
-                    ballsHeld = (ballsHeld + 1).coerceAtMost(MAX_BALLS_HELD)
-                    world.removeBall(d.targetId)
-                    BlackBox.event(
-                        "ball_collected", "targetId" to d.targetId,
-                        "label" to live?.label, "ballsHeld" to ballsHeld,
+                val track = world.trackById(d.targetId)
+                if (track == null || !track.isChaseable(now)) {
+                    drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                    jamGuard?.update(spinning = false)
+                    terminalPickup.resetApproach()
+                } else {
+                    val jam = jamGuard?.update(spinning = true)
+                    if (jam == IntakeJamGuard.State.JAMMED) {
+                        BlackBox.log("record" to "jam", "state" to "JAMMED")
+                    }
+                    val bumped = pickupSensor.update(spinning = true)
+                    val terminal = terminalPickup.update(track, px, py, h, bumped, now)
+                    when {
+                        terminal.phase == TerminalPickupPhase.ABORTED -> {
+                            world.invalidateBall(track.id, terminal.reason)
+                            drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                            terminalPickup.resetApproach()
+                            BlackBox.event("terminal_aborted", "targetId" to track.id, "why" to terminal.reason)
+                        }
+                        terminal.pickupConfirmed -> {
+                            ballsHeld = (ballsHeld + 1).coerceAtMost(MAX_BALLS_HELD)
+                            world.removeBall(track.id)
+                            drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                            terminalPickup.resetApproach()
+                            BlackBox.event(
+                                "ball_collected", "targetId" to track.id,
+                                "label" to track.label, "how" to terminal.reason, "ballsHeld" to ballsHeld,
+                            )
+                        }
+                        else -> {
+                            val maxPower = if (terminal.phase == TerminalPickupPhase.BLIND) TERMINAL_BLIND_MAX_POWER else 0.6
+                            drive.setDrivePowers(steerTo(track.fieldXcm, track.fieldYcm, px, py, h, maxPower))
+                        }
+                    }
+                    telemetry.addData(
+                        "PICKUP ${track.id}",
+                        "%s | %.0fcm | sigma %.0fcm".format(terminal.phase.name, terminal.distanceCm, track.positionSigmaCm),
                     )
                 }
             }

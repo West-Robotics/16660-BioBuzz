@@ -154,6 +154,7 @@ class BioBuzzTeleOp : LinearOpMode() {
         ShotPredictor.ensureLoaded(hardwareMap.appContext)
         val shadowWorld = WorldModel()
         val shadowPlanner = StrategicPlanner()
+        val terminalPickup = TerminalPickupController()
         val tiltGuard = TiltGuard(hardwareMap)
         var clockStart = -1.0
         var lastShadowNanos = 0L
@@ -227,6 +228,15 @@ class BioBuzzTeleOp : LinearOpMode() {
             hive?.aprilTagEnabled = gamepad1.right_bumper
             val target = hive?.update()
             tagOverlay?.publish(target)
+            if (vision != null && ballLocator != null) {
+                val now = System.nanoTime()
+                val pose = locator?.pose
+                val px = pose?.position?.x?.times(2.54)
+                val py = pose?.position?.y?.times(2.54)
+                val heading = pose?.heading?.toDouble() ?: 0.0
+                shadowWorld.update(ballLocator.sightings(), px, py, heading, now)
+                shadowWorld.updateHive(target, px, py, heading, now)
+            }
 
             // ---- SHOOTING ALIGN ASSIST (hold RIGHT bumper) ----
             val alignAssist = gamepad1.right_bumper
@@ -314,15 +324,49 @@ class BioBuzzTeleOp : LinearOpMode() {
 
             // ---- BALL CAPTURE ASSIST (hold LEFT bumper; needs vision) ----
             if (gamepad1.left_bumper && vision != null && ballLocator != null) {
-                val ball = ballLocator.nearestBall()
-                if (ball != null) {
-                    val strafeAssist = cfg.CAPTURE_BEARING_GAIN * ball.bearingDeg
-                    val approachAssist = cfg.CAPTURE_RANGE_GAIN *
-                        (ball.distanceCm - cfg.CAPTURE_APPROACH_CM)
+                val now = System.nanoTime()
+                val pose = locator?.pose
+                var assistDistanceCm: Double? = null
+                var assistBearingDeg = 0.0
+                var assistPowerCap = cfg.ASSIST_MAX_POWER
+                if (pose != null) {
+                    val px = pose.position.x * 2.54
+                    val py = pose.position.y * 2.54
+                    val heading = pose.heading.toDouble()
+                    val track = shadowWorld.chaseableBalls(now).minByOrNull { it.distanceTo(px, py) }
+                    if (track != null) {
+                        val terminal = terminalPickup.update(
+                            track, px, py, heading, currentBump = false,
+                            nowNanos = now, confirmationEnabled = false,
+                        )
+                        if (terminal.allowMotion) {
+                            assistDistanceCm = terminal.distanceCm
+                            assistBearingDeg = terminal.bearingDeg
+                            if (terminal.phase == TerminalPickupPhase.BLIND) assistPowerCap = TERMINAL_BLIND_MAX_POWER
+                        } else if (terminal.phase == TerminalPickupPhase.ABORTED) {
+                            shadowWorld.invalidateBall(track.id, terminal.reason)
+                            terminalPickup.resetApproach()
+                        }
+                    } else {
+                        terminalPickup.resetApproach()
+                    }
+                } else {
+                    val ball = ballLocator.nearestBall()
+                    if (ball != null) {
+                        assistDistanceCm = ball.distanceCm
+                        assistBearingDeg = ball.bearingDeg
+                    }
+                }
+                if (assistDistanceCm != null) {
+                    val strafeAssist = (cfg.CAPTURE_BEARING_GAIN * assistBearingDeg)
+                        .coerceIn(-assistPowerCap, assistPowerCap)
+                    val approachAssist = cfg.CAPTURE_RANGE_GAIN * (assistDistanceCm - cfg.CAPTURE_APPROACH_CM)
                     strafe = (strafe + strafeAssist).coerceIn(-1.0, 1.0)
-                    forward = (forward + approachAssist.coerceIn(-cfg.ASSIST_MAX_POWER, cfg.ASSIST_MAX_POWER))
+                    forward = (forward + approachAssist.coerceIn(-assistPowerCap, assistPowerCap))
                         .coerceIn(-1.0, 1.0)
                 }
+            } else {
+                terminalPickup.resetApproach()
             }
 
             // ---- TILT GUARD: cut drive power, not just warn (the legality ----
@@ -367,27 +411,32 @@ class BioBuzzTeleOp : LinearOpMode() {
 
             // ===== ACTIVE DODGE (opponent avoidance) =====
             // Use WorldModel opponent tracks + vision to dodge incoming robots.
-            if (DODGE_ENABLED && !tipping && !pushed && shadowWorld != null) {
-                val opponents = shadowWorld.opponents()
+            if (DODGE_ENABLED && !tipping && !pushed) {
                 val now = System.nanoTime()
+                val opponents = shadowWorld.opponents().filter { it.ageSec(now) <= DODGE_LOOKAHEAD_SEC }
+                val pose = locator?.pose
                 for (opp in opponents) {
-                    val distCm = hypot(opp.fieldXcm, opp.fieldYcm)
-                    val bearingDeg = Math.toDegrees(atan2(opp.fieldYcm, opp.fieldXcm))
-                    // Emergency brake if opponent is RIGHT ON US
+                    val robotXcm = pose?.position?.x?.times(2.54) ?: 0.0
+                    val robotYcm = pose?.position?.y?.times(2.54) ?: 0.0
+                    val dx = opp.fieldXcm - robotXcm
+                    val dy = opp.fieldYcm - robotYcm
+                    val distCm = hypot(dx, dy)
+                    val bearingDeg = if (pose != null) {
+                        opp.relativeToRobot(robotXcm, robotYcm, pose.heading.toDouble()).second
+                    } else {
+                        Math.toDegrees(atan2(-dy, dx))
+                    }
                     if (distCm < DODGE_MIN_DIST_CM) {
                         forward = 0.0
                         strafe = 0.0
                         turn = 0.0
                         break
                     }
-                    // Dodge if opponent is close and approaching
                     if (distCm < DODGE_TRIGGER_DIST_CM) {
-                        // Check if opponent is moving toward us (negative radial velocity)
-                        val radialVel = (opp.fieldXcm * opp.velXcmPerSec + opp.fieldYcm * opp.velYcmPerSec) / max(distCm, 1.0)
+                        val radialVel = (dx * opp.velXcmPerSec + dy * opp.velYcmPerSec) / max(distCm, 1.0)
                         val timeToImpact = if (radialVel < -10.0) distCm / abs(radialVel) else Double.POSITIVE_INFINITY
                         if (timeToImpact < DODGE_LOOKAHEAD_SEC) {
-                            // Dodge perpendicular to bearing (strafe away + turn away)
-                            val dodgeDir = if (bearingDeg > 0) -1.0 else 1.0  // strafe opposite to bearing
+                            val dodgeDir = if (bearingDeg > 0) -1.0 else 1.0
                             strafe = (strafe + dodgeDir * DODGE_STRAFE_POWER).coerceIn(-1.0, 1.0)
                             turn = (turn + dodgeDir * DODGE_TURN_POWER).coerceIn(-1.0, 1.0)
                             break
@@ -563,8 +612,6 @@ class BioBuzzTeleOp : LinearOpMode() {
                 now - lastShadowNanos > 1_000_000_000L
             ) {
                 lastShadowNanos = now
-                shadowWorld.update(ballLocator.sightings(), null, null, 0.0, now)
-                shadowWorld.updateHive(target, null, null, 0.0, now)
                 val remaining = (MATCH_TELEOP_SECONDS - (runtime - clockStart)).coerceAtLeast(0.0)
                 // hypothetical: 1 ball held — reveals the AI's ball preference
                 // and endgame discipline without knowing our real payload.

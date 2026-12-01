@@ -6,6 +6,7 @@ import android.graphics.Paint
 import org.firstinspires.ftc.robotcore.external.Telemetry
 import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibration
 import org.firstinspires.ftc.teamcode.vision.CameraId
+import org.firstinspires.ftc.teamcode.vision.DownCameraGeometry
 import org.firstinspires.ftc.teamcode.vision.VisionConfig
 import org.firstinspires.ftc.vision.VisionProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection
@@ -340,14 +341,16 @@ class HiveScoring(
 /** One ball detection from the FRONT camera blob locators (immutable). */
 data class BallTarget(
     val label: String,
-    /** Straight-line distance estimate, cm (from known physical ball width). */
+    /** Horizontal floor-plane distance from robot center, cm. */
     val distanceCm: Double,
-    /** + = ball is right of the camera center, degrees. */
+    /** + = ball is right of the robot centerline, degrees. */
     val bearingDeg: Double,
     val screenX: Double,
     val screenY: Double,
-    /** Contour area in px^2 — used as a confidence/noise floor. */
     val contourArea: Double,
+    val captureTimeNanos: Long = 0L,
+    val positionSigmaCm: Double = WM_MEASUREMENT_SIGMA_CM,
+    val clipped: Boolean = false,
 )
 
 /**
@@ -362,6 +365,23 @@ data class BallTarget(
  * (C270_FOCAL_LENGTH_PIXELS at 640x480 + known physical widths from globals).
  */
 class BallLocator {
+
+    private class CaptureClock : VisionProcessor {
+        @Volatile var captureNanos = 0L
+        override fun init(width: Int, height: Int, calibration: CameraCalibration?) {}
+        override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
+            captureNanos = captureTimeNanos
+            return null
+        }
+        override fun onDrawFrame(
+            canvas: Canvas?,
+            onscreenWidth: Int,
+            onscreenHeight: Int,
+            scaleBmpPxToCanvasPx: Float,
+            scaleCanvasDensity: Float,
+            userContext: Any?,
+        ) {}
+    }
 
     private data class Source(
         val proc: ColorBlobLocatorProcessor,
@@ -389,10 +409,30 @@ class BallLocator {
         .setDrawContours(false)
         .build()
 
+    private val captureClock = CaptureClock()
+    private val groundGeometry = VisionConfig.FRONT_CAMERA.let { camera ->
+        DownCameraGeometry(
+            focalLengthPx = camera.intrinsics.focalLengthPx,
+            centerXPx = camera.intrinsics.centerX,
+            centerYPx = camera.intrinsics.centerY,
+            cameraHeightCm = camera.extrinsics.positionZcm,
+            cameraForwardCm = camera.extrinsics.positionXcm,
+            cameraLeftCm = camera.extrinsics.positionYcm,
+            tiltFromVerticalDeg = GROUND_CAM_TILT_FROM_VERTICAL_DEG,
+            yawDeg = camera.extrinsics.yawDeg,
+            rollDeg = camera.extrinsics.rollDeg,
+        )
+    }
+
     /** Add these to the FRONT camera portal. */
     val processors = listOf(
-        pollen.proc, nectarBlue.proc, nectarRed.proc, nectarRedWrap.proc,
+        captureClock, pollen.proc, nectarBlue.proc, nectarRed.proc, nectarRedWrap.proc,
         flower.proc, robotDetector,
+    )
+
+    fun nearBallBlindDistanceCm(): Double? = groundGeometry.nearBlindDistanceCm(
+        GROUND_CAM_HEIGHT,
+        targetHeightCm = POLLEN_PHYSICAL_WIDTH_MM / 20.0,
     )
 
     private fun source(
@@ -415,9 +455,7 @@ class BallLocator {
      *  can also add detector-only finds). */
     fun visibleTargets(): List<BallTarget> {
         val out = mutableListOf<BallTarget>()
-        // nectarRedWrap must be listed too: it covers the wrapping half of the
-        // red hue band (H 168-180) and shares the "Nectar Red" label — without
-        // it those blobs are processed by the portal but never surfaced.
+        val captureNanos = captureClock.captureNanos
         for (src in listOf(pollen, nectarBlue, nectarRed, nectarRedWrap, flower)) {
             val blobs = try {
                 src.proc.blobs.toList()
@@ -429,17 +467,26 @@ class BallLocator {
                 val box = blob.boxFit
                 val pixelWidth = max(box.size.width, box.size.height)
                 if (pixelWidth < 2.0) continue
+                val targetHeightCm = if (src.isBall) src.widthMm / 20.0 else 0.0
+                val point = groundGeometry.groundPoint(box.center.x, box.center.y, targetHeightCm) ?: continue
+                val halfExtent = pixelWidth / 2.0
+                val clipped = box.center.x - halfExtent <= 1.0 ||
+                    box.center.x + halfExtent >= GROUND_CAM_WIDTH - 1.0 ||
+                    box.center.y - halfExtent <= 1.0 ||
+                    box.center.y + halfExtent >= GROUND_CAM_HEIGHT - 1.0
+                val baseSigma = if (clipped) WM_CLIPPED_MEASUREMENT_SIGMA_CM else WM_MEASUREMENT_SIGMA_CM
 
                 out.add(
                     BallTarget(
                         label = src.label,
-                        distanceCm = C270_FOCAL_LENGTH_PIXELS * src.widthMm / pixelWidth / 10.0,
-                        bearingDeg = Math.toDegrees(
-                            atan2(box.center.x - GROUND_CAM_WIDTH / 2.0, C270_FOCAL_LENGTH_PIXELS),
-                        ),
+                        distanceCm = point.distanceCm,
+                        bearingDeg = point.bearingDeg,
                         screenX = box.center.x,
                         screenY = box.center.y,
                         contourArea = blob.contourArea.toDouble(),
+                        captureTimeNanos = captureNanos,
+                        positionSigmaCm = baseSigma + point.distanceCm * WM_RANGE_SIGMA_FRACTION,
+                        clipped = clipped,
                     ),
                 )
             }
@@ -484,6 +531,8 @@ class BallLocator {
                     screenX = box.center.x,
                     screenY = box.center.y,
                     contourArea = blob.contourArea.toDouble(),
+                    captureTimeNanos = captureClock.captureNanos,
+                    positionSigmaCm = WM_CLIPPED_MEASUREMENT_SIGMA_CM,
                 ),
             )
         }
@@ -496,9 +545,20 @@ class BallLocator {
      */
     fun sightings(): List<Sighting> =
         visibleTargets().map {
-            Sighting(it.label, it.distanceCm, it.bearingDeg, it.contourArea, isBall = it.label != "Flower")
+            Sighting(
+                it.label, it.distanceCm, it.bearingDeg, it.contourArea,
+                isBall = it.label != "Flower",
+                captureTimeNanos = it.captureTimeNanos,
+                positionSigmaCm = it.positionSigmaCm,
+                clipped = it.clipped,
+            )
         } + visibleRobots().map {
-            Sighting("Robot", it.distanceCm, it.bearingDeg, it.contourArea, isBall = false)
+            Sighting(
+                "Robot", it.distanceCm, it.bearingDeg, it.contourArea,
+                isBall = false,
+                captureTimeNanos = it.captureTimeNanos,
+                positionSigmaCm = it.positionSigmaCm,
+            )
         }
 
     /** Point value of a target (globals.kt: POLLEN_VALUE / NECTAR_VALUE). */

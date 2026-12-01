@@ -63,6 +63,7 @@ class BioBuzzAutonomous : LinearOpMode() {
     private lateinit var clock: PhaseClock
     private lateinit var pickupSensor: PickupCurrentSensor
     private val world = WorldModel()
+    private val terminalPickup = TerminalPickupController()
 
     override fun runOpMode() {
         // ---- boot-time hardware probe: no full autonomy kit -> stay parked ----
@@ -322,11 +323,10 @@ class BioBuzzAutonomous : LinearOpMode() {
      *      GO_SCORE / USE_FLOWER / PARK exit the phase early so the phase
      *      machine can act on the strategy immediately,
      *   3. dodge opponent robots sitting in the pursuit corridor,
-     *   4. pursue the track's FIELD position — dead-reckoned on the fused
-     *      pose when the ball has left the FOV — with a turn-toward-ball
-     *      term so wide bearings rotate the intake onto the ball,
-     *   5. confirm pickup by proximity-settle, then removeBall() so the
-     *      map never re-chases a collected ball,
+     *   4. pursue the track's filtered FIELD position through a bounded,
+     *      uncertainty-gated terminal approach with reduced blind speed,
+     *   5. confirm pickup by intake current or bounded contact dwell, then
+     *      removeBall() so the map never re-chases a collected ball,
      *   6. nothing worth doing (HOLD): sweep-search in place instead of the
      *      old blind forward creep.
      * Bounded by AUTONOMOUS_COLLECT_TIMEOUT_MS.
@@ -341,11 +341,10 @@ class BioBuzzAutonomous : LinearOpMode() {
      *      GO_SCORE / USE_FLOWER / PARK exit the phase early so the phase
      *      machine can act on the strategy immediately,
      *   3. dodge opponent robots sitting in the pursuit corridor,
-     *   4. pursue the track's FIELD position — dead-reckoned on the fused
-     *      pose when the ball has left the FOV — with a turn-toward-ball
-     *      term so wide bearings rotate the intake onto the ball,
-     *   5. confirm pickup by proximity-settle, then removeBall() so the
-     *      map never re-chases a collected ball,
+     *   4. pursue the track's filtered FIELD position through a bounded,
+     *      uncertainty-gated terminal approach with reduced blind speed,
+     *   5. confirm pickup by intake current or bounded contact dwell, then
+     *      removeBall() so the map never re-chases a collected ball,
      *   6. nothing worth doing (HOLD): sweep-search in place instead of the
      *      old blind forward creep.
      * Bounded by AUTONOMOUS_COLLECT_TIMEOUT_MS.
@@ -361,7 +360,6 @@ class BioBuzzAutonomous : LinearOpMode() {
         var committedId: Int? = null
         var challengerId: Int? = null
         var challengerWins = 0
-        var closeSinceNanos = 0L
         var dodgeSign = 0        // latched dodge direction (+left / -right in RR strafe terms)
         var dodgeUntilNanos = 0L
         var blockedSinceNanos = 0L
@@ -417,7 +415,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                 if (current == null) {
                     committedId = decision.targetId
                     challengerId = null; challengerWins = 0
-                    closeSinceNanos = 0L // fresh commitment: no settle time carried over
+                    terminalPickup.resetApproach()
                 } else if (decision.targetId != committedId) {
                     if (challengerId == decision.targetId) challengerWins++ else challengerWins = 1
                     challengerId = decision.targetId
@@ -428,7 +426,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                         )
                         committedId = decision.targetId
                         challengerId = null; challengerWins = 0
-                        closeSinceNanos = 0L // settle time cannot transfer between balls
+                        terminalPickup.resetApproach()
                     }
                 } else {
                     challengerId = null; challengerWins = 0
@@ -436,17 +434,13 @@ class BioBuzzAutonomous : LinearOpMode() {
             }
 
             var target = committedId?.let { world.trackById(it) }
-            // Chase eligibility: fresh-enough sighting of a solid-enough blob.
-            if (target != null &&
-                (target.ageSec(now) > DEAD_RECKON_MAX_AGE_SEC || target.lastAreaPx < CHASE_MIN_CONTOUR_AREA_PX)
-            ) {
+            if (target != null && !target.isChaseable(now)) {
                 committedId = null
                 target = null
             }
 
             if (target == null) {
-                // ---- 6. nothing worth chasing: sweep-search in place ----
-                closeSinceNanos = 0L
+                terminalPickup.resetApproach()
                 dodgeSign = 0
                 telemetry.addData("COLLECT", "no target — sweep | ${world.summary()}")
                 telemetry.update()
@@ -469,7 +463,6 @@ class BioBuzzAutonomous : LinearOpMode() {
                     dodgeUntilNanos = now + (DODGE_LATCH_MS * 1e6).toLong()
                 }
                 if (blockedSinceNanos == 0L) blockedSinceNanos = now
-                closeSinceNanos = 0L
 
                 val givingUp = (now - blockedSinceNanos) / 1e6 >= BLOCKED_GIVEUP_MS
                 val stillLatched = now < dodgeUntilNanos
@@ -493,58 +486,56 @@ class BioBuzzAutonomous : LinearOpMode() {
                 blockedSinceNanos = 0L
             }
 
-            // ---- 4. pursue the track's field position (live or remembered) ----
-            val forward = (HiveScoringConfig.CAPTURE_RANGE_GAIN *
-                (distCm - HiveScoringConfig.CAPTURE_APPROACH_CM))
-                .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
-            val strafe = (-HiveScoringConfig.CAPTURE_BEARING_GAIN * bearingDeg)
-                .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
-            // Turn toward the ball while translating (RR: +turn CCW).
-            val turn = (-CAPTURE_TURN_GAIN * bearingDeg)
-                .coerceIn(-CAPTURE_TURN_MAX_POWER, CAPTURE_TURN_MAX_POWER)
-            drive.setDrivePowers(PoseVelocity2d(Vector2d(forward, strafe), turn))
-
-            val live = target.ageSec(now) <= WM_VISIBLE_FRESH_SEC
-            telemetry.addData(
-                "COLLECT $collected/$MAX_BALLS_HELD",
-                "%s %.0fcm %+.1fdeg %s".format(
-                    target.label, distCm, bearingDeg, if (live) "[live]" else "[memory]",
-                ),
-            )
-            telemetry.update()
-
-            // ---- 5. pickup confirmation: current bump (physical) or settle ----
-            val bumpPickup = bumped && distCm <= PICKUP_CONFIRM_CM * 1.5
-            val settled = if (distCm <= PICKUP_CONFIRM_CM) {
-                if (closeSinceNanos == 0L) {
-                    closeSinceNanos = now
-                    false
-                } else {
-                    (now - closeSinceNanos) / 1e6 >= PICKUP_SETTLE_MS
-                }
-            } else {
-                closeSinceNanos = 0L
-                false
+            // ---- 4. bounded live/predicted terminal approach ----
+            val terminal = terminalPickup.update(target, px, py, hdg, bumped, now)
+            if (terminal.phase == TerminalPickupPhase.ABORTED) {
+                world.invalidateBall(target.id, terminal.reason)
+                committedId = null
+                drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                BlackBox.event("terminal_aborted", "targetId" to target.id, "why" to terminal.reason)
+                telemetry.addData("COLLECT", "prediction rejected: ${terminal.reason}")
+                telemetry.update()
+                continue
             }
-
-            if (bumpPickup || settled) {
+            if (terminal.pickupConfirmed) {
                 collected++
                 world.removeBall(target.id)
                 committedId = null
-                closeSinceNanos = 0L
-                BlackBox.event(
-                    "pickup",
-                    "label" to target.label, "how" to if (bumpPickup) "current" else "settled",
-                )
-                telemetry.addData(
-                    "COLLECT pickup",
-                    "${target.label} (%s)".format(if (bumpPickup) "current bump" else "settled"),
-                )
+                terminalPickup.resetApproach()
+                drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                BlackBox.event("pickup", "label" to target.label, "how" to terminal.reason)
+                telemetry.addData("COLLECT pickup", "${target.label} (${terminal.reason})")
                 telemetry.update()
+                continue
             }
+
+            val motionCap = if (terminal.phase == TerminalPickupPhase.BLIND) {
+                TERMINAL_BLIND_MAX_POWER
+            } else {
+                HiveScoringConfig.ASSIST_MAX_POWER
+            }
+            val forward = (HiveScoringConfig.CAPTURE_RANGE_GAIN *
+                (terminal.distanceCm - HiveScoringConfig.CAPTURE_APPROACH_CM))
+                .coerceIn(-motionCap, motionCap)
+            val strafe = (-HiveScoringConfig.CAPTURE_BEARING_GAIN * terminal.bearingDeg)
+                .coerceIn(-motionCap, motionCap)
+            val turnCap = minOf(CAPTURE_TURN_MAX_POWER, motionCap)
+            val turn = (-CAPTURE_TURN_GAIN * terminal.bearingDeg)
+                .coerceIn(-turnCap, turnCap)
+            drive.setDrivePowers(PoseVelocity2d(Vector2d(forward, strafe), turn))
+
+            telemetry.addData(
+                "COLLECT $collected/$MAX_BALLS_HELD",
+                "%s %.0fcm %+.1fdeg [%s] sigma %.0fcm".format(
+                    target.label, terminal.distanceCm, terminal.bearingDeg,
+                    terminal.phase.name, target.positionSigmaCm,
+                ),
+            )
+            telemetry.update()
         }
 
         drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+        terminalPickup.resetApproach()
         jamGuard.update(spinning = false) // zeroes the intake + resets the guard
         intake.stop()
         return collected

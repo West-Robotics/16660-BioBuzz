@@ -160,10 +160,28 @@ const val WM_ROBOT_MAX_AGE_SEC = 6.0    // opponents are assumed to have moved b
 const val WM_CONFIDENCE_TAU_SEC = 10.0   // confidence decay time constant
 
 // -- Ball pursuit upgrades (COLLECT phase; see BioBuzzAutonomous.collectBalls) --
-const val WM_TRACK_EMA_ALPHA = 0.4        // track position smoothing on re-sight (0..1, higher = trust newer)
 const val WM_VISIBLE_FRESH_SEC = 0.3      // a track re-sighted within this is "visible now"
 const val DEAD_RECKON_MAX_AGE_SEC = 3.0   // chase an unseen ball's remembered spot for at most this long
 const val CHASE_MIN_CONTOUR_AREA_PX = 350.0 // smaller/farther blobs are remembered but not chased
+const val WM_MEASUREMENT_SIGMA_CM = 5.0   // MEASURE: calibrated floor-target position noise
+const val WM_CLIPPED_MEASUREMENT_SIGMA_CM = 20.0 // edge-clipped blobs cannot provide precise range
+const val WM_RANGE_SIGMA_FRACTION = 0.03  // additional range-proportional camera uncertainty
+const val WM_INITIAL_VELOCITY_SIGMA_CM_PER_SEC = 75.0
+const val WM_FILTER_ACCEL_NOISE_CM_PER_SEC2 = 35.0 // unmodeled contacts and rolling changes
+const val WM_GATE_SIGMA = 3.0             // statistical re-association gate, with WM_TRACK_MATCH_CM floor
+const val CHASE_MAX_SIGMA_CM = 35.0       // remembered position must remain at least this certain
+
+// MEASURE: roll a ball on the match floor; a = initialSpeed^2 / (2 * stoppingDistance).
+const val BALL_ROLLING_DECELERATION_CM_PER_SEC2 = 55.0
+const val WM_OPPONENT_CONTACT_RADIUS_CM = 45.0 // robot half-width + ball radius + margin
+const val WM_CONTEST_LOOKAHEAD_SEC = 1.2
+const val WM_CONTEST_POSITION_SIGMA_CM = 35.0
+
+// Blind pickup is deliberately shorter and stricter than ordinary dead reckoning.
+const val TERMINAL_HANDOFF_CM = 55.0      // enter bounded blind mode only inside this range
+const val TERMINAL_BLIND_TIMEOUT_MS = 1400.0
+const val TERMINAL_MAX_SIGMA_CM = 22.0
+const val TERMINAL_BLIND_MAX_POWER = 0.18 // slower than visible pursuit; hard cap, not a target speed
 const val TARGET_SWITCH_CONFIRM_LOOPS = 3 // challenger must win this many consecutive planner picks to unseat a target
 const val AVOID_ROBOT_BEARING_DEG = 15.0   // robot blob within this of the target bearing blocks pursuit
 const val AVOID_ROBOT_STRAFE = 0.15        // sidestep power while dodging a blocking robot
@@ -387,6 +405,7 @@ const val GROUND_CAM_WIDTH = 640
 const val GROUND_CAM_HEIGHT = 480
 const val C270_FOCAL_LENGTH_PIXELS = 543.0
 const val C270_HORIZONTAL_FOV_DEGREES = 47.0
+const val GROUND_CAM_TILT_FROM_VERTICAL_DEG = 25.0 // MEASURE: + tilts the down camera toward robot-forward
 const val POLLEN_PHYSICAL_WIDTH_MM = 71.12
 const val NECTAR_PHYSICAL_WIDTH_MM = 91.44
 const val APRILTAG_PHYSICAL_WIDTH_MM = 82.55 // 3.25 inches

@@ -526,7 +526,7 @@ class LandmarkTracker(private val cameraId: CameraId) {
         val p = Math.toRadians(ext.pitchDeg)
         val cp = cos(p)
         val sp = sin(p)
-        v = doubleArrayOf(v[0] * cp + v[2] * sp, v[1], -v[0] * sp + v[2] * cp)
+        v = doubleArrayOf(v[0] * cp - v[2] * sp, v[1], v[0] * sp + v[2] * cp)
 
         // 5. Mount yaw about robot +z, then robot heading about world +z (CCW).
         val yaw = Math.toRadians(ext.yawDeg)

@@ -1,40 +1,5 @@
 package org.firstinspires.ftc.teamcode
 
-/** Tracks proximity-settle pickup confirmation independently of robot hardware. */
-internal class SelfPlayPickupConfirmation(private val settleMs: Double) {
-    private val confirmedTargetIds = mutableSetOf<Int>()
-    private var approachTargetId: Int? = null
-    private var closeSinceNanos = 0L
-
-    /** Clears only the current approach; a confirmed track stays confirmed. */
-    fun resetApproach() {
-        approachTargetId = null
-        closeSinceNanos = 0L
-    }
-
-    /** Returns true exactly once, when [targetId] completes a fresh settle interval. */
-    fun update(targetId: Int, closeEnough: Boolean, nowNanos: Long): Boolean {
-        if (targetId in confirmedTargetIds) return false
-        if (approachTargetId != targetId) {
-            approachTargetId = targetId
-            closeSinceNanos = 0L
-        }
-        if (!closeEnough) {
-            closeSinceNanos = 0L
-            return false
-        }
-        if (closeSinceNanos == 0L) {
-            closeSinceNanos = nowNanos
-            return false
-        }
-        if ((nowNanos - closeSinceNanos) / 1e6 < settleMs) return false
-
-        confirmedTargetIds.add(targetId)
-        closeSinceNanos = 0L
-        return true
-    }
-}
-
 internal enum class FlowerPullEvent { NONE, START_REVERSE, COMPLETE }
 
 /** Non-blocking SelfPlay flower pull; the deadman remains responsive between ticks. */

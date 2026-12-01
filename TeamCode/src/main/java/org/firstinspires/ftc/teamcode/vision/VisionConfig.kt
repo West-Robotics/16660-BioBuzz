@@ -1,6 +1,7 @@
 package org.firstinspires.ftc.teamcode.vision
 
 import com.acmerobotics.dashboard.config.Config
+import org.firstinspires.ftc.teamcode.GROUND_CAM_TILT_FROM_VERTICAL_DEG
 
 // ============================================================================
 // SECTION 1: Immutable snapshot types shared across the vision pipeline
@@ -380,14 +381,10 @@ object VisionConfig {
     )
 
     /**
-     * FRONT camera — low, facing forward at field walls/posts/structures.
-     *
-     * Carries the translation channel by default: walls are closer and more
-     * fronto-parallel than the angled ceiling view, and the geometry of low
-     * structures (posts, wall bases, corners) makes pixel motion a more stable
-     * scale reference. Note wall distance still varies as the robot moves —
-     * calibrate sceneDistanceCm at your typical working distance (Test 3) and
-     * lower translationTrust if the venue has poor wall geometry.
+     * FRONT/ground camera — angled down toward the floor for game-piece detection.
+     * Its tilt is measured from vertical, independently of the planar localization
+     * pitch below. The angled floor view has no single translation depth, so it
+     * contributes heading only until a separate calibrated floor-odometry model exists.
      */
     val FRONT_CAMERA = CameraCalibration(
         cameraId = CameraId.FRONT,
@@ -400,14 +397,14 @@ object VisionConfig {
             positionXcm = 15.0,         // MEASURE
             positionYcm = 0.0,          // MEASURE
             positionZcm = 20.0,         // MEASURE
-            yawDeg = 0.0,               // MEASURE: facing forward
-            pitchDeg = 0.0,             // MEASURE
+            yawDeg = 0.0,               // MEASURE: optical axis tilted toward robot-forward
+            pitchDeg = -(90.0 - GROUND_CAM_TILT_FROM_VERTICAL_DEG),
             rollDeg = 0.0,              // MEASURE
-            imageToRobotYawDeg = 0.0,   // MEASURE (Test 3): wall moves backward when we go forward
-            sceneDistanceCm = 150.0,    // MEASURE + TUNE (Test 3): typical robot-to-wall distance
+            imageToRobotYawDeg = 0.0,   // MEASURE (Visual Localization Test 3)
+            sceneDistanceCm = 30.0,     // unused while translationTrust is zero
             headingSign = -1.0,         // MEASURE (Test 2)
-            translationTrust = 1.0,     // front camera carries translation
-            headingTrust = 1.0,         // and also contributes heading
+            translationTrust = 0.0,     // angled floor depth varies across the image
+            headingTrust = 1.0,
         ),
     )
 

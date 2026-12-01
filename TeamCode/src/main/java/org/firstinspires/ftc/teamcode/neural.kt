@@ -20,6 +20,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import com.qualcomm.robotcore.hardware.HardwareMap
 import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibration
+import org.firstinspires.ftc.teamcode.vision.DownCameraGeometry
+import org.firstinspires.ftc.teamcode.vision.VisionConfig
 import org.firstinspires.ftc.vision.VisionProcessor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,9 +35,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
-import kotlin.math.atan2
 import kotlin.math.exp
-import kotlin.math.max
 import kotlin.math.tanh
 
 
@@ -283,7 +283,7 @@ object NeuralReferee {
         val additions = latestList
             .filter { d -> d.labelId in NN_LABELS.indices && d.label != "?" }
             .filter { d -> targets.none { t -> sameLabel(d, t) && insideBox(t.screenX, t.screenY, d) } }
-            .map { d -> d.toBallTarget() }
+            .mapNotNull { d -> d.toBallTarget() }
 
         // Ghost statistic: detector-only additions / total NN detections.
         ghostEma += a * (additions.size.toDouble() / latestList.size.coerceAtLeast(1) - ghostEma)
@@ -350,21 +350,40 @@ object NeuralReferee {
             py > d.y - ty && py < d.y + d.h + ty
     }
 
-    /** Same pinhole math as BallLocator, for detector-added PRIMARY targets. */
-    private fun Detection.toBallTarget(): BallTarget {
-        val pixelWidth = max(w, h).coerceAtLeast(2.0)
+    private val groundGeometry = VisionConfig.FRONT_CAMERA.let { camera ->
+        DownCameraGeometry(
+            focalLengthPx = camera.intrinsics.focalLengthPx,
+            centerXPx = camera.intrinsics.centerX,
+            centerYPx = camera.intrinsics.centerY,
+            cameraHeightCm = camera.extrinsics.positionZcm,
+            cameraForwardCm = camera.extrinsics.positionXcm,
+            cameraLeftCm = camera.extrinsics.positionYcm,
+            tiltFromVerticalDeg = GROUND_CAM_TILT_FROM_VERTICAL_DEG,
+            yawDeg = camera.extrinsics.yawDeg,
+            rollDeg = camera.extrinsics.rollDeg,
+        )
+    }
+
+    private fun Detection.toBallTarget(): BallTarget? {
         val widthMm = when (label) {
             "Pollen" -> POLLEN_PHYSICAL_WIDTH_MM
             "Flower" -> FLOWER_PHYSICAL_WIDTH_MM
             else -> NECTAR_PHYSICAL_WIDTH_MM
         }
+        val targetHeightCm = if (label == "Flower") 0.0 else widthMm / 20.0
+        val point = groundGeometry.groundPoint(centerX, centerY, targetHeightCm) ?: return null
+        val clipped = x <= 1.0 || y <= 1.0 || x + w >= GROUND_CAM_WIDTH - 1.0 || y + h >= GROUND_CAM_HEIGHT - 1.0
         return BallTarget(
             label = label,
-            distanceCm = C270_FOCAL_LENGTH_PIXELS * widthMm / pixelWidth / 10.0,
-            bearingDeg = Math.toDegrees(atan2(centerX - GROUND_CAM_WIDTH / 2.0, C270_FOCAL_LENGTH_PIXELS)),
+            distanceCm = point.distanceCm,
+            bearingDeg = point.bearingDeg,
             screenX = centerX,
             screenY = centerY,
             contourArea = w * h,
+            captureTimeNanos = latestNanos,
+            positionSigmaCm = (if (clipped) WM_CLIPPED_MEASUREMENT_SIGMA_CM else WM_MEASUREMENT_SIGMA_CM) +
+                point.distanceCm * WM_RANGE_SIGMA_FRACTION,
+            clipped = clipped,
         )
     }
 }

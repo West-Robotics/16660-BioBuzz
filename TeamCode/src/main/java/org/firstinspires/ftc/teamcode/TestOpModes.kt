@@ -10,6 +10,7 @@ import org.firstinspires.ftc.teamcode.vision.VisionConfig
 import org.firstinspires.ftc.teamcode.vision.VisionSubsystem
 import org.firstinspires.ftc.teamcode.vision.VisionTuning
 import org.firstinspires.ftc.vision.VisionPortal
+import org.firstinspires.ftc.vision.VisionProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagSingleDetection
 import org.opencv.core.Point
@@ -136,11 +137,15 @@ class CameraCalibrationOpMode : LinearOpMode() {
         val frontTag = tagProcessor()
         val upOverlay = CalibrationOverlay()
         val frontOverlay = CalibrationOverlay()
+        val floorTargets = BallLocator()
 
         // Stacked live previews for both cameras on the Driver Station.
         val viewIds = VisionPortal.makeMultiPortalView(2, VisionPortal.MultiPortalLayout.VERTICAL)
         val upPortal = portal(upCam, VisionTuning.UP_CAM_WIDTH, VisionTuning.UP_CAM_HEIGHT, viewIds[0], upTag, upOverlay)
-        val frontPortal = portal(frontCam, VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT, viewIds[1], frontTag, frontOverlay)
+        val frontPortal = portal(
+            frontCam, VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT,
+            viewIds[1], frontTag, frontOverlay, floorTargets.processors,
+        )
 
         telemetry.addLine("C270 calibration: show ONE printed (non-hive) AprilTag")
         telemetry.addLine("squarely at one camera; enter distance & tag size.")
@@ -148,6 +153,8 @@ class CameraCalibrationOpMode : LinearOpMode() {
         telemetry.addData("Default tag width", "%.1f mm (3.25in BioBuzz tag)", tagWidthMm)
         telemetry.addLine("DPAD UP/DOWN: distance | DPAD L/R: tag width | X: 10x")
         telemetry.addLine("A: hold/release averaging")
+        telemetry.addLine("Floor check: put a ball on tape marks at measured robot-center distances.")
+        telemetry.addLine("Verify 30/60/100cm; adjust mount height/offset/tilt if all ranges disagree.")
         telemetry.update()
 
         waitForStart()
@@ -175,6 +182,27 @@ class CameraCalibrationOpMode : LinearOpMode() {
             telemetry.addLine("----------------------------------------")
             showCamera("FRONT / ground cam", front, VisionTuning.FRONT_CAM_WIDTH, frontCfg.focalLengthPx, "VisionConfig.kt: FRONT_CAMERA.focalLengthPx")
             telemetry.addLine("----------------------------------------")
+            telemetry.addData(
+                "FLOOR MODEL",
+                "tilt %.0fdeg from vertical | near blind edge %s cm".format(
+                    GROUND_CAM_TILT_FROM_VERTICAL_DEG,
+                    floorTargets.nearBallBlindDistanceCm()?.let { "%.1f".format(it) } ?: "n/a",
+                ),
+            )
+            val visibleFloorTargets = floorTargets.visibleTargets()
+            if (visibleFloorTargets.isEmpty()) {
+                telemetry.addLine("No floor target; place a colored ball on a measured tape mark.")
+            }
+            visibleFloorTargets.take(3).forEach { target ->
+                telemetry.addData(
+                    "FLOOR ${target.label}",
+                    "%.1fcm %+.1fdeg | sigma %.1fcm%s".format(
+                        target.distanceCm, target.bearingDeg, target.positionSigmaCm,
+                        if (target.clipped) " | CLIPPED" else "",
+                    ),
+                )
+            }
+            telemetry.addLine("----------------------------------------")
             showHeld()
             telemetry.update()
         }
@@ -198,11 +226,12 @@ class CameraCalibrationOpMode : LinearOpMode() {
         viewId: Int,
         processor: AprilTagProcessor,
         overlay: CalibrationOverlay,
+        extraProcessors: List<VisionProcessor> = emptyList(),
     ): VisionPortal = VisionPortal.Builder()
         .setCamera(cam)
         .setCameraResolution(Size(width, height))
         .setLiveViewContainerId(viewId)
-        .addProcessors(processor, overlay)
+        .addProcessors(processor, overlay, *extraProcessors.toTypedArray())
         .build()
 
     private fun handleControls() {
