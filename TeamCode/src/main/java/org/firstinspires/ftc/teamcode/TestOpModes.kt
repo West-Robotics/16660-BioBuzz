@@ -16,6 +16,8 @@ import org.firstinspires.ftc.vision.apriltag.AprilTagSingleDetection
 import org.opencv.core.Point
 import java.util.Locale
 import kotlin.math.atan
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Vision localization, camera/flywheel calibration, and neural validation OpModes. */
@@ -106,7 +108,7 @@ class VisualLocalizationTest : LinearOpMode() {
  *     (and C270_FOCAL_LENGTH_PIXELS in globals.kt if you calibrate at 640x480)
  *  8. Sanity checks built into telemetry:
  *     - "dist with configured focal" should read ~ your tape-measure distance
- *     - horizontal FOV should land around 55-60 deg for a C270
+ *     - nominal horizontal FOV is ~45.2 deg at 640x480 from Logitech's 55 deg diagonal spec
  */
 @TeleOp(name = "Camera Calibration (C270)", group = "Test")
 class CameraCalibrationOpMode : LinearOpMode() {
@@ -115,7 +117,10 @@ class CameraCalibrationOpMode : LinearOpMode() {
     private var tagWidthMm = APRILTAG_PHYSICAL_WIDTH_MM
     private var holding = false
     private val held = mutableListOf<Double>()
+    private val rollingCalibrator = RollingDecelerationCalibrator()
     private var prevA = false
+    private var prevB = false
+    private var prevY = false
 
     /** One single-tag measurement (all pixel values at the camera's stream resolution). */
     private data class TagMeasure(
@@ -155,6 +160,8 @@ class CameraCalibrationOpMode : LinearOpMode() {
         telemetry.addLine("A: hold/release averaging")
         telemetry.addLine("Floor check: put a ball on tape marks at measured robot-center distances.")
         telemetry.addLine("Verify 30/60/100cm; adjust mount height/offset/tilt if all ranges disagree.")
+        telemetry.addLine("B: start/stop rolling fit — robot STILL, roll ONE ball straight through view.")
+        telemetry.addLine("Y: clear rolling-fit runs. No timer or acceleration measurement is needed.")
         telemetry.update()
 
         waitForStart()
@@ -190,6 +197,18 @@ class CameraCalibrationOpMode : LinearOpMode() {
                 ),
             )
             val visibleFloorTargets = floorTargets.visibleTargets()
+            rollingCalibrator.update(
+                visibleFloorTargets.filter { it.label != "Flower" }.map { target ->
+                    val bearing = Math.toRadians(target.bearingDeg)
+                    RollingBallObservation(
+                        label = target.label,
+                        forwardCm = target.distanceCm * cos(bearing),
+                        leftCm = -target.distanceCm * sin(bearing),
+                        captureTimeNanos = target.captureTimeNanos,
+                    )
+                },
+                System.nanoTime(),
+            )
             if (visibleFloorTargets.isEmpty()) {
                 telemetry.addLine("No floor target; place a colored ball on a measured tape mark.")
             }
@@ -199,6 +218,26 @@ class CameraCalibrationOpMode : LinearOpMode() {
                     "%.1fcm %+.1fdeg | sigma %.1fcm%s".format(
                         target.distanceCm, target.bearingDeg, target.positionSigmaCm,
                         if (target.clipped) " | CLIPPED" else "",
+                    ),
+                )
+            }
+            val rollingResult = rollingCalibrator.lastResult
+            telemetry.addData(
+                "ROLLING FIT",
+                when {
+                    rollingCalibrator.capturing -> "recording ${rollingCalibrator.sampleCount} samples — B to finish"
+                    rollingResult != null -> "a %.1f cm/s² | R² %.3f | %.0fcm | %d samples".format(
+                        rollingResult.decelerationCmPerSec2, rollingResult.fitR2,
+                        rollingResult.distanceCm, rollingResult.sampleCount,
+                    )
+                    else -> rollingCalibrator.status
+                },
+            )
+            rollingCalibrator.medianDeceleration()?.let {
+                telemetry.addData(
+                    "ROLLING MEDIAN",
+                    "%.1f cm/s² across %d runs -> BALL_ROLLING_DECELERATION_CM_PER_SEC2".format(
+                        it, rollingCalibrator.validRunCount,
                     ),
                 )
             }
@@ -256,6 +295,14 @@ class CameraCalibrationOpMode : LinearOpMode() {
             if (holding) held.clear()
         }
         prevA = a
+        val b = gamepad1.b
+        if (b && !prevB) {
+            if (rollingCalibrator.capturing) rollingCalibrator.stop() else rollingCalibrator.start()
+        }
+        prevB = b
+        val y = gamepad1.y
+        if (y && !prevY) rollingCalibrator.clearRuns()
+        prevY = y
     }
 
     /** Largest single tag in view, with the implied focal length. Clusters are ignored. */

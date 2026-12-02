@@ -1022,8 +1022,8 @@ them; it just cannot aim or find balls.
 
 | Camera | Config name | Mount | Looks at |
 |--------|-------------|-------|----------|
-| UP | `Webcam High` | Angled up | AprilTags on the hive |
-| FRONT | `Webcam Ground` | Down, tilted 25° from vertical toward the front | Balls and flowers on the floor |
+| UP | `Webcam High` | Upright/normal, facing forward | AprilTags on the hive and forward structures |
+| FRONT | `Webcam Ground` | Upside down, tilted 25° from vertical toward the front | Balls and flowers on the floor |
 
 If only one camera is present, the code runs with that one. If both are
 missing, the vision stack is not built at all and the teleop says
@@ -1031,8 +1031,14 @@ missing, the vision stack is not built at all and the teleop says
 
 ## 9.3 Calibrating the cameras (required for world-model accuracy)
 
-The camera focal length is a **measurement**, and the code has a placeholder
-(`C270_FOCAL_LENGTH_PIXELS = 543`) until you do it.
+Logitech specifies **720p/30 fps and a 55° diagonal FOV** for the C270. It does
+not publish exact horizontal intrinsics. The code derives the nominal 640×480
+focal length (about **768.39 px**) from that diagonal specification and scales
+it by image width for the other camera. This assumes the specification refers
+to the full 4:3 sensor; cropping, lens variation, and focus can change the real
+value. The specification is a good default, not a centimeter-accuracy guarantee.
+
+To check the actual focal length:
 
 1. Print an AprilTag that is **NOT** a BioBuzz hive tag (IDs 30–45 are hive
    tags; use ID 1 from the 36h11 family).
@@ -1045,20 +1051,16 @@ The camera focal length is a **measurement**, and the code has a placeholder
    - Hold **A** → averages 30 frames and shows a stable focal length
 6. Write the value into `vision/VisionConfig.kt`:
    ```kotlin
-   val UP_CAMERA = CameraIntrinsics(
-       focalLengthPx = YOUR_MEASURED_VALUE,
-       centerX = 400, centerY = 224,   // half of 800x448
-       distortion = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)
-   )
-   val FRONT_CAMERA = CameraIntrinsics(
-       focalLengthPx = YOUR_MEASURED_VALUE,
-       centerX = 320, centerY = 240,   // half of 640x480
-       distortion = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)
-   )
+   // UP_CAMERA.intrinsics
+   focalLengthPx = C270_FOCAL_LENGTH_PIXELS * 800.0 / 640.0,
+
+   // FRONT_CAMERA.intrinsics
+   focalLengthPx = C270_FOCAL_LENGTH_PIXELS,
    ```
 
 Sanity checks on the calibration screen: "dist with cfg" should match your tape
-measure, and the horizontal FOV should land around 55–60° for a C270.
+measure. The nominal horizontal FOV at 640×480 is about 45.2° from the official
+55° diagonal specification; the measured value can differ with the camera crop.
 
 ### Floor projection and the near blind boundary
 
@@ -1068,9 +1070,10 @@ the physical robot:
 
 1. Lens height above the floor and lens forward/left offset from robot center.
    Write them to `FRONT_CAMERA.extrinsics.positionXcm/Ycm/Zcm`.
-2. Optical-axis tilt **from vertical**, not from horizontal. The current mount
-   is 25°; verify it with an angle gauge and set
-   `GROUND_CAM_TILT_FROM_VERTICAL_DEG`. Also measure mount yaw and roll.
+2. Optical-axis tilt **from vertical**, not from horizontal. The down mount is
+   25° and physically upside down, so `FRONT_CAMERA.extrinsics.rollDeg = 180`.
+   Verify tilt with an angle gauge and set `GROUND_CAM_TILT_FROM_VERTICAL_DEG`.
+   The high camera is upright and forward-facing: pitch and roll are zero.
 3. Run **Camera Calibration (C270)**. Put tape marks or marked sticks at known
    robot-center distances (for example 30, 60, and 100 cm), then place a real
    ball on each mark. The `FLOOR` rows show modeled distance, bearing, and
@@ -1078,7 +1081,8 @@ the physical robot:
 4. If every range has the same scale error, recheck focal length. A constant
    offset indicates mount position/height error; error that changes strongly
    with range indicates tilt error. The displayed **near blind edge** is the
-   modeled last visible centerline distance at the bottom image row.
+   modeled last visible centerline distance at the nearer horizontal image edge
+   (bottom for an upright camera, top for the upside-down down camera).
 
 Do not enable blind-pickup guidance in a match until these measured targets
 agree at several distances. Edge-clipped detections deliberately receive high
@@ -1176,17 +1180,26 @@ position uncertainty (`sigmaCm`), all included in Black Box records.
 - Without a usable robot pose, TeleOp does not invent field motion: capture
   assist uses live detections only.
 
-The rolling constant is a physical measurement. Roll a ball on the actual match
-floor, measure initial speed and stopping distance, then set:
+### Automatic rolling-deceleration calibration
 
-```
-BALL_ROLLING_DECELERATION_CM_PER_SEC2 = initialSpeedCmPerSec² / (2 * stoppingDistanceCm)
-```
+Rolling resistance is not a C270 specification and cannot be computed exactly
+from ball geometry alone: it depends on the ball, carpet/field tiles, dust, and
+contact. The robot can measure it for you using the relation
+`v² = v0² - 2*a*distance`:
 
-A phone's slow-motion video and a tape measure are sufficient. Repeat in both
-field directions and average the result. The default 55 cm/s² is only a starting
-estimate. This is rolling/contact estimation, not a full rigid-body simulation;
-unexpected collisions are represented by growing uncertainty and invalidation.
+1. Keep the robot completely still and run **Camera Calibration (C270)**.
+2. Press **B**, then roll ONE ball straight through the down camera's view for
+   at least 30 cm without hitting the intake, walls, or another robot.
+3. Press **B** again before the ball stops or leaves view. The fit uses every
+   tracked segment; no timer, phone, or manual acceleration calculation is needed.
+4. Read `ROLLING FIT`: deceleration, R² fit quality, path length, and samples.
+   Reject collisions or curved paths and repeat. A good fit has R² near 1.
+5. Repeat in the opposite direction. `ROLLING MEDIAN` combines the valid runs;
+   copy that value into `BALL_ROLLING_DECELERATION_CM_PER_SEC2`. **Y** clears runs.
+
+The default 55 cm/s² is only a starting estimate. This is rolling/contact
+estimation, not a full rigid-body simulation; unexpected collisions are
+represented by growing uncertainty and invalidation.
 
 ---
 
@@ -1589,6 +1602,7 @@ code runs.
 │   ├── BallPhysics.kt                 # Exact rolling-deceleration rollout
 │   ├── BallTrackFilter.kt             # Position/velocity covariance filtering
 │   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine
+│   ├── RollingDecelerationCalibrator.kt # Automatic v²-vs-distance floor calibration
 │   ├── hivescoring.kt                 # HiveScoring, BallLocator, TagInfoOverlay
 │   ├── cameras.kt                     # Legacy VisionSystem
 │   ├── ControlFrame.kt                # 20 ms motor-poll frame limiter
@@ -1891,7 +1905,9 @@ TELEOP_HOLD_MAX_POWER = 0.25
 ## 14.12 Vision (`vision/VisionConfig.kt`)
 
 ```kotlin
-C270_FOCAL_LENGTH_PIXELS = 543.0   // MEASURE THIS
+C270_DIAGONAL_FOV_DEGREES = 55.0  // official Logitech specification
+C270_FOCAL_LENGTH_PIXELS = 768.39 // nominal at 640x480; derived by CameraOptics
+C270_HORIZONTAL_FOV_DEGREES = 45.22 // nominal 4:3 value; derived by CameraOptics
 CAMERA_WIDTH_PIXELS = 800
 CAMERA_HEIGHT_PIXELS = 448
 GROUND_CAM_WIDTH = 640
@@ -1916,7 +1932,7 @@ ROBOT_PHYSICAL_WIDTH_MM = 450.0
 | Prove the robot is ready | **PRE-FLIGHT CHECK** | — |
 | Tune HSV ranges | `tools/hsv_calibrator.py` | `globals.kt` |
 | Calibrate camera focal length + floor projection | Camera Calibration (C270) | `vision/VisionConfig.kt`, `globals.kt` |
-| Measure rolling deceleration | Tape measure + slow-motion video | `globals.kt` |
+| Measure rolling deceleration automatically | Camera Calibration (C270), B to start/stop | `globals.kt` |
 | Calibrate the shooter | Flywheel Calibration | `globals.kt` |
 | Tune RR drive | (FTC Dashboard) | `roadrunner/MecanumDrive.kt` |
 | Simplest autonomous check | Simple 50cm Out-Back | — |

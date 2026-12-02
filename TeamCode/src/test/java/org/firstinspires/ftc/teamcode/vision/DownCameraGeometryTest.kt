@@ -61,7 +61,22 @@ class DownCameraGeometryTest {
     }
 
     @Test
-    fun `near blind distance uses bottom row`() {
+    fun `upside down mount flips both image axes`() {
+        val geometry = geometry(roll = 180.0)
+        val center = geometry.groundPoint(320.0, 240.0)!!
+        val pixelRight = geometry.groundPoint(400.0, 240.0)!!
+        val pixelBottom = geometry.groundPoint(320.0, 400.0)!!
+        assertTrue(pixelRight.leftCm > center.leftCm)
+        assertTrue(pixelBottom.distanceCm > center.distanceCm)
+        val pixel = geometry.project(pixelBottom.forwardCm, pixelBottom.leftCm)!!
+        assertEquals(320.0, pixel.x, 1e-9)
+        assertEquals(400.0, pixel.y, 1e-9)
+        val expectedNear = geometry.groundPoint(320.0, 0.0)!!.distanceCm
+        assertEquals(expectedNear, geometry.nearBlindDistanceCm(480)!!, 1e-9)
+    }
+
+    @Test
+    fun `near blind distance uses nearer image edge`() {
         val geometry = geometry(forward = 15.0)
         val expected = geometry.groundPoint(320.0, 479.0)!!.distanceCm
         assertEquals(expected, geometry.nearBlindDistanceCm(480)!!, 1e-9)

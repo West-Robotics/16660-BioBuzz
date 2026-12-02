@@ -361,8 +361,8 @@ data class BallTarget(
  *                         (see the priority constants in globals.kt)
  *  - [nearestFlower]    — flower target for the customizable pull-out phase
  *
- * Distance/angle use the same pinhole math as the old VisionSystem
- * (C270_FOCAL_LENGTH_PIXELS at 640x480 + known physical widths from globals).
+ * Ball distance/angle use the calibrated down-camera floor projection;
+ * opponent blobs retain a rough apparent-width estimate.
  */
 class BallLocator {
 

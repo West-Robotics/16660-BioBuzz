@@ -1,6 +1,7 @@
 // i am used to in c++, where it is best practice to have all global variables in one file,
 // so they are all easy to change and modify
 package org.firstinspires.ftc.teamcode
+import org.firstinspires.ftc.teamcode.vision.CameraOptics
 import org.firstinspires.ftc.vision.opencv.ColorRange
 import org.firstinspires.ftc.vision.opencv.ColorSpace
 import org.opencv.core.Scalar
@@ -171,7 +172,7 @@ const val WM_FILTER_ACCEL_NOISE_CM_PER_SEC2 = 35.0 // unmodeled contacts and rol
 const val WM_GATE_SIGMA = 3.0             // statistical re-association gate, with WM_TRACK_MATCH_CM floor
 const val CHASE_MAX_SIGMA_CM = 35.0       // remembered position must remain at least this certain
 
-// MEASURE: roll a ball on the match floor; a = initialSpeed^2 / (2 * stoppingDistance).
+// MEASURE automatically: Camera Calibration (C270), B to start/stop a straight rolling-ball fit.
 const val BALL_ROLLING_DECELERATION_CM_PER_SEC2 = 55.0
 const val WM_OPPONENT_CONTACT_RADIUS_CM = 45.0 // robot half-width + ball radius + margin
 const val WM_CONTEST_LOOKAHEAD_SEC = 1.2
@@ -386,12 +387,12 @@ const val GROUND_CAM_NAME = "Webcam Ground"
 const val HIGH_CAM_NAME = "Webcam High"
 
 // --- Hybrid visual localization (two cameras with intentionally different views) ---
-// The UP camera (ceiling: rafters, trusses, lights, beams) and the FRONT camera
-// (field walls, perimeter, posts, corners, rigid structures) feed ONE pose estimator.
+// The upright, forward-facing HIGH camera observes field structures while the
+// upside-down GROUND camera observes floor pieces; both feed ONE pose estimator.
 // These default to the webcams already present in the hardware configuration;
 // change the names here if dedicated cameras are added.
-const val UP_CAM_NAME = HIGH_CAM_NAME      // MEASURE: camera angled upward at the ceiling
-const val FRONT_CAM_NAME = GROUND_CAM_NAME // MEASURE: camera facing forward at field structures
+const val UP_CAM_NAME = HIGH_CAM_NAME      // upright/normal, facing robot-forward
+const val FRONT_CAM_NAME = GROUND_CAM_NAME // upside down, 25 degrees from vertical toward robot-forward
 
 // MEASURE: the IMU device name in the hardware configuration ("imu" is the REV Hub default).
 const val RR_IMU_NAME = "imu"
@@ -403,8 +404,15 @@ const val CAMERA_WIDTH_PIXELS = 800
 const val CAMERA_HEIGHT_PIXELS = 448
 const val GROUND_CAM_WIDTH = 640
 const val GROUND_CAM_HEIGHT = 480
-const val C270_FOCAL_LENGTH_PIXELS = 543.0
-const val C270_HORIZONTAL_FOV_DEGREES = 47.0
+// Logitech publishes 55° diagonal FOV and 720p/30 fps, not calibrated horizontal intrinsics.
+// These nominal values assume the advertised diagonal refers to the full 4:3 sensor.
+const val C270_DIAGONAL_FOV_DEGREES = 55.0
+val C270_FOCAL_LENGTH_PIXELS = CameraOptics.focalLengthFromDiagonalFov(
+    GROUND_CAM_WIDTH, GROUND_CAM_HEIGHT, C270_DIAGONAL_FOV_DEGREES,
+)
+val C270_HORIZONTAL_FOV_DEGREES = CameraOptics.horizontalFovFromDiagonal(
+    C270_DIAGONAL_FOV_DEGREES, GROUND_CAM_WIDTH.toDouble() / GROUND_CAM_HEIGHT,
+)
 const val GROUND_CAM_TILT_FROM_VERTICAL_DEG = 25.0 // MEASURE: + tilts the down camera toward robot-forward
 const val POLLEN_PHYSICAL_WIDTH_MM = 71.12
 const val NECTAR_PHYSICAL_WIDTH_MM = 91.44

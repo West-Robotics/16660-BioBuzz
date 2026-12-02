@@ -17,7 +17,8 @@ data class ImagePixel(val x: Double, val y: Double)
  * Projects the down-looking camera onto a horizontal floor plane.
  *
  * Positive tilt moves the optical axis from vertical toward robot-forward.
- * Image top looks farther forward; image bottom is the near blind-band edge.
+ * At zero roll, image top looks farther forward and image bottom looks nearer;
+ * a 180° roll (the physical down-camera mount) reverses both image axes.
  */
 class DownCameraGeometry(
     private val focalLengthPx: Double,
@@ -86,7 +87,10 @@ class DownCameraGeometry(
 
     fun nearBlindDistanceCm(imageHeightPixels: Int, targetHeightCm: Double = 0.0): Double? {
         if (imageHeightPixels <= 0) return null
-        return groundPoint(centerXPx, imageHeightPixels - 1.0, targetHeightCm)?.distanceCm
+        return listOfNotNull(
+            groundPoint(centerXPx, 0.0, targetHeightCm)?.distanceCm,
+            groundPoint(centerXPx, imageHeightPixels - 1.0, targetHeightCm)?.distanceCm,
+        ).minOrNull()
     }
 
     private fun dot(a: DoubleArray, b: DoubleArray): Double = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
