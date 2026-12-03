@@ -1,5 +1,6 @@
 package org.firstinspires.ftc.teamcode.vision
 
+import org.firstinspires.ftc.vision.VisionPortal
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import kotlin.math.atan
@@ -22,6 +23,11 @@ class CameraOpticsTest {
         val horizontal = CameraOptics.horizontalFovFromDiagonal(55.0, 4.0 / 3.0)
         assertEquals(horizontal, Math.toDegrees(2.0 * atan(320.0 / focal)), 1e-9)
         assertEquals(55.0, Math.toDegrees(2.0 * atan(tan(Math.toRadians(horizontal) / 2.0) * 5.0 / 4.0)), 1e-9)
+    }
+
+    @Test
+    fun `camera transport explicitly avoids uncompressed default`() {
+        assertEquals(VisionPortal.StreamFormat.MJPEG, VisionTuning.CAMERA_STREAM_FORMAT)
     }
 
     @Test

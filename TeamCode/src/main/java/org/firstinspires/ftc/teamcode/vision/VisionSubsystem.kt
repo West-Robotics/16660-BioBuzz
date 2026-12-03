@@ -433,6 +433,7 @@ class VisionSubsystem(
             VisionPortal.Builder()
                 .setCamera(hardwareMap.get(WebcamName::class.java, UP_CAM_NAME))
                 .setCameraResolution(Size(VisionTuning.UP_CAM_WIDTH, VisionTuning.UP_CAM_HEIGHT))
+                .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
                 .setLiveViewContainerId(portalViewIds[0])
                 .setShowStatsOverlay(true)
                 .addProcessors(upProcessor, *extraUpProcessors.toTypedArray())
@@ -446,6 +447,7 @@ class VisionSubsystem(
             VisionPortal.Builder()
                 .setCamera(hardwareMap.get(WebcamName::class.java, FRONT_CAM_NAME))
                 .setCameraResolution(Size(VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT))
+                .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
                 .setLiveViewContainerId(portalViewIds[1])
                 .setShowStatsOverlay(true)
                 .addProcessors(

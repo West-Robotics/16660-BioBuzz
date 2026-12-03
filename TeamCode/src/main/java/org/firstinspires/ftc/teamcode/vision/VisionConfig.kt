@@ -4,6 +4,7 @@ import com.acmerobotics.dashboard.config.Config
 import org.firstinspires.ftc.teamcode.C270_FOCAL_LENGTH_PIXELS
 import org.firstinspires.ftc.teamcode.GROUND_CAM_TILT_FROM_VERTICAL_DEG
 import org.firstinspires.ftc.teamcode.GROUND_CAM_WIDTH
+import org.firstinspires.ftc.vision.VisionPortal
 
 // ============================================================================
 // SECTION 1: Immutable snapshot types shared across the vision pipeline
@@ -219,6 +220,9 @@ object VisionTuning {
     const val GUIDANCE_RATE_LIMIT = 0.05       // max power change per loop (accel limiting)
 
     // ---------- Camera stream ----------
+    // EasyOpenCV otherwise defaults to uncompressed YUY2 and warns that the
+    // camera is capped below its MJPEG rate. Keep resolution; compress transport.
+    val CAMERA_STREAM_FORMAT = VisionPortal.StreamFormat.MJPEG
     // UP camera at 800x448: more pixels = more AprilTag range, and LK with ~60
     // features still fits the 30 fps budget. (C270 supports 640x480, 800x448
     // and 1280x720.) FRONT stays at 640x480 where the blob locators' focal

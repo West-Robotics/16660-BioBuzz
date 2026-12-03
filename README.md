@@ -1164,6 +1164,10 @@ Match vision keeps full camera resolution, HSV bounds/contours, AprilTag detail,
 neural model accuracy, and JPEG quality. Performance comes from eliminating
 duplicate work and CPU contention:
 
+- Both camera portals explicitly use **MJPEG transport**. EasyOpenCV otherwise
+  defaults to uncompressed **YUY2** and can warn that the camera is limited to
+  20 FPS even though its MJPEG mode supports more. Resolution and detector
+  settings are unchanged; this removes a USB-bandwidth bottleneck, not vision detail.
 - Camera previews are paused by default in match OpModes. In **BioBuzz TeleOp**,
   **D-pad Up** resumes/pauses the complete preview, including feature overlays,
   exact blob contours, and tag outlines. Diagnostic OpModes keep previews enabled.

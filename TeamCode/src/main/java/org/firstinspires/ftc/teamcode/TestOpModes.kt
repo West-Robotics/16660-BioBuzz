@@ -273,6 +273,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
     ): VisionPortal = VisionPortal.Builder()
         .setCamera(cam)
         .setCameraResolution(Size(width, height))
+        .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
         .setLiveViewContainerId(viewId)
         .addProcessors(processor, overlay, *extraProcessors.toTypedArray())
         .build()
