@@ -227,11 +227,9 @@ object VisionTuning {
     const val UP_CAM_HEIGHT = 448
     const val FRONT_CAM_WIDTH = 640
     const val FRONT_CAM_HEIGHT = 480
-    // Full-rate tracking (process EVERY frame): small inter-frame displacements
-    // keep Lucas-Kanade locked on its features. Two 640x480 pipelines with ~60
-    // features each fit the control hub budget at 30 fps; if the FPS telemetry
-    // sags, raise this to 2 (~15 Hz) — tracking tolerates it, it just
-    // reacquires more often.
+    // Full-rate tracking while localization is enabled. Match OpModes gate the
+    // whole flow/RANSAC pipeline on actual guidance/fusion use instead of paying
+    // for it continuously. Keep 1 to preserve tracking quality when requested.
     const val PROCESS_EVERY_NTH_FRAME = 1
     const val DEBUG_OVERLAY = true            // draw tracked features / RANSAC classes
 

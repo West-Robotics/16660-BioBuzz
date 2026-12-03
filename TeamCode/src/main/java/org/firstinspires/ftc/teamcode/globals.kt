@@ -2,8 +2,6 @@
 // so they are all easy to change and modify
 package org.firstinspires.ftc.teamcode
 import org.firstinspires.ftc.teamcode.vision.CameraOptics
-import org.firstinspires.ftc.vision.opencv.ColorRange
-import org.firstinspires.ftc.vision.opencv.ColorSpace
 import org.opencv.core.Scalar
 
 var DEBUG_MODE = true
@@ -470,41 +468,20 @@ fun teamClusterNames(team: TeamColor): Set<String> = when (team) {
 // The bands are separated by DEAD BANDS so venue lighting can't bleed one
 // game piece into another:  red 0-12  |  pollen 14-35  |  flower 45-80.
 // Re-tune on-site with tools/hsv_calibrator.py if detections misfire.
-val POLLEN_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(14.0, 100.0, 100.0),
-    Scalar(35.0, 255.0, 255.0)
-)
-val NECTAR_BLUE_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(100.0, 100.0, 100.0),
-    Scalar(140.0, 255.0, 255.0)
-)
+val POLLEN_HSV_BAND = HsvBand(Scalar(14.0, 100.0, 100.0), Scalar(35.0, 255.0, 255.0))
+val POLLEN_HSV_RANGE = POLLEN_HSV_BAND.toColorRange()
+val NECTAR_BLUE_HSV_BAND = HsvBand(Scalar(100.0, 100.0, 100.0), Scalar(140.0, 255.0, 255.0))
+val NECTAR_BLUE_HSV_RANGE = NECTAR_BLUE_HSV_BAND.toColorRange()
 // OpenCV hue wraps at 180, so true red sits near BOTH H=0 and H=180.
-// ColorRange cannot express a wrapping band, so red nectar needs a second
-// range + processor with the SAME "Nectar Red" label (see BallLocator /
-// VisionSystem) — downstream scoring/priority logic is unchanged.
-val NECTAR_RED_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(0.0, 100.0, 100.0),
-    Scalar(12.0, 255.0, 255.0)
-)
-val NECTAR_RED_WRAP_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(168.0, 100.0, 100.0),
-    Scalar(180.0, 255.0, 255.0)
-)
-val FLOWER_GREEN_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(45.0, 50.0, 50.0),
-    Scalar(80.0, 255.0, 255.0)
-)
+val NECTAR_RED_HSV_BAND = HsvBand(Scalar(0.0, 100.0, 100.0), Scalar(12.0, 255.0, 255.0))
+val NECTAR_RED_HSV_RANGE = NECTAR_RED_HSV_BAND.toColorRange()
+val NECTAR_RED_WRAP_HSV_BAND = HsvBand(Scalar(168.0, 100.0, 100.0), Scalar(180.0, 255.0, 255.0))
+val NECTAR_RED_WRAP_HSV_RANGE = NECTAR_RED_WRAP_HSV_BAND.toColorRange()
+val FLOWER_GREEN_HSV_BAND = HsvBand(Scalar(45.0, 50.0, 50.0), Scalar(80.0, 255.0, 255.0))
+val FLOWER_GREEN_HSV_RANGE = FLOWER_GREEN_HSV_BAND.toColorRange()
 // Robots: large dark shapes (black plastic, shadows). Loose V/S bounds catch most lighting.
-val ROBOT_DARK_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(0.0, 0.0, 0.0),
-    Scalar(180.0, 120.0, 90.0)
-)
+val ROBOT_DARK_HSV_BAND = HsvBand(Scalar(0.0, 0.0, 0.0), Scalar(180.0, 120.0, 90.0))
+val ROBOT_DARK_HSV_RANGE = ROBOT_DARK_HSV_BAND.toColorRange()
 
 // Minimum contour area (px^2 at 640x480) for a blob to count as a robot, not noise.
 const val MIN_ROBOT_CONTOUR_AREA = 4000.0

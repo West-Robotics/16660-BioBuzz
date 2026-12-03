@@ -200,6 +200,7 @@ Everything else is a test or diagnostic.
 | **LB** | Ball assist | Strafes toward the nearest ball |
 | **RB** | Aim assist | Turns toward the hive and auto-feeds |
 | **Y** | Drive scheme | Switches between normal and raw-stick driving |
+| **D-pad ↑** | Camera preview | Resume/pause full preview; pause for maximum FPS |
 | **D-pad ←/→** | (during INIT) | Red / Blue alliance |
 
 ---
@@ -1157,7 +1158,42 @@ FTC Dashboard → Config → `VisionTuning`:
 | `GUIDANCE_TIMEOUT_MS` | 4000 | Max guidance time |
 | `GUIDANCE_CONFIDENCE_FLOOR` | 0.45 | Refuse to move below this confidence |
 
-## 9.7 Predictive ball world model
+## 9.7 Camera performance and the 20 FPS target
+
+Match vision keeps full camera resolution, HSV bounds/contours, AprilTag detail,
+neural model accuracy, and JPEG quality. Performance comes from eliminating
+duplicate work and CPU contention:
+
+- Camera previews are paused by default in match OpModes. In **BioBuzz TeleOp**,
+  **D-pad Up** resumes/pauses the complete preview, including feature overlays,
+  exact blob contours, and tag outlines. Diagnostic OpModes keep previews enabled.
+- Optical flow, RANSAC, and landmark mapping are off until visual guidance or
+  pose correction actually requests them. Guidance restores the previous state
+  when it finishes. **Visual Localization Test** still runs the complete pipeline.
+- AprilTag detection uses one native thread and runs only during hive
+  alignment/scoring, not throughout collection. Detection detail is unchanged.
+- The FRONT camera uses one HSV conversion for all colors. Contour mode, area
+  thresholds, and `minAreaRect` geometry are unchanged; native contours are
+  explicitly released after each immutable snapshot.
+- TFLite uses a bounded worker with two reusable buffers and one inference
+  thread. The camera never waits for inference; model input and decoding are
+  unchanged. If inference cannot keep up, excess frames drop instead of stalling
+  the camera, just as the old blocking path effectively dropped them.
+- State-log writes and JPEG encoding use low-priority background writers.
+  World-model logs are actually limited to `BLACKBOX_STATE_LOG_HZ`; JPEG capture
+  remains at the configured rate and quality on both cameras.
+- TeleOp keeps every telemetry field but formats/transmits it at 10 Hz instead
+  of rebuilding the dashboard every motor-control iteration.
+
+**UP CAM fps** and **FRONT CAM fps** in telemetry report the complete portal
+rate, not a localization-only rate. **Neural Net Test** also reports HSV
+processing milliseconds, neural-worker inference time, and dropped worker frames.
+Run it on the Control Hub and verify **both cameras stay at or above 20 FPS**
+with preview off, then check **BioBuzz TeleOp** during capture and shooting
+assists. Desktop JVM tests cannot measure USB camera throughput or Control Hub
+CPU contention, so a desktop build alone is not proof of the hardware FPS target.
+
+## 9.8 Predictive ball world model
 
 `WorldModel` keeps field-relative ball, flower, and opponent tracks after they
 leave the image. Each ball has position, velocity, observation count, and a
@@ -1293,6 +1329,7 @@ behaviour of the robot from your laptop:
 | **RT** (hold) | Spin the flywheel to the right speed and fire |
 | **LB** (hold) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
 | **RB** (hold) | Shoot align assist — turn toward the hive and auto-feed |
+| **D-pad ↑** | Resume/pause full camera preview; pause for maximum FPS |
 | **D-pad ←/→** (during INIT) | Select RED / BLUE alliance |
 
 ## 11.2 The three drive modes
@@ -1600,6 +1637,8 @@ code runs.
 │   ├── hardware.kt                    # HardwareProbe, IntakeJamGuard, TiltGuard
 │   ├── autonomy.kt                    # PhaseClock, ShooterModel, WorldModel (pure Kotlin)
 │   ├── BallPhysics.kt                 # Exact rolling-deceleration rollout
+│   ├── MultiColorBallProcessor.kt     # Shared HSV conversion + immutable contour snapshots
+│   ├── RateGate.kt                    # Capture-time work acceptance rate limiting
 │   ├── BallTrackFilter.kt             # Position/velocity covariance filtering
 │   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine
 │   ├── RollingDecelerationCalibrator.kt # Automatic v²-vs-distance floor calibration

@@ -121,6 +121,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
         val aprilTagProcessor = AprilTagProcessor.Builder()
             .setDrawTagOutline(true)
+            .setNumThreads(1)
             .setDrawAxes(false)
             .build()
         val tagOverlay = TagInfoOverlay()
@@ -134,7 +135,9 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
             extraFrontProcessors = ballLocator.processors + frontFrames +
                 DetectorProcessor(hardwareMap.appContext),
         )
-        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId)
+        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId) { enabled ->
+            vision.setAprilTagsEnabled(enabled)
+        }
         intake = Intake()
         pickupSensor = PickupCurrentSensor(intake)
         flywheel = FlyWheel()
@@ -213,6 +216,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 val deadman = gamepad1.left_trigger > 0.5
                 val tipping = tiltGuard?.isTipping() ?: false
                 if (!deadman || tipping) {
+                    hive.aprilTagEnabled = false
                     terminalPickup.resetApproach()
                     flowerPull.reset()
                     drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
@@ -237,6 +241,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                     continue
                 }
 
+                hive.aprilTagEnabled = decision.action == PlannerAction.GO_SCORE
                 execute(decision, px, py, h)
 
                 // ---- black box state @ BLACKBOX_STATE_LOG_HZ ----
@@ -274,6 +279,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 telemetry.update()
             }
         } finally {
+            hive.aprilTagEnabled = false
             drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
             intake.stop()
             flywheel.stop()

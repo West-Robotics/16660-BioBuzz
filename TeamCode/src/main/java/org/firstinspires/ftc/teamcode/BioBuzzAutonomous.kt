@@ -90,6 +90,7 @@ class BioBuzzAutonomous : LinearOpMode() {
         // UP camera, ball blobs on the FRONT camera — no extra cameras).
         val aprilTagProcessor = AprilTagProcessor.Builder()
             .setDrawTagOutline(true)
+            .setNumThreads(1)
             .setDrawAxes(false)
             .setDrawCubeProjection(false)
             .build()
@@ -102,7 +103,9 @@ class BioBuzzAutonomous : LinearOpMode() {
             extraFrontProcessors = ballLocator.processors + FrameGrabProcessor("FRONT") +
                 DetectorProcessor(hardwareMap.appContext),
         )
-        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId)
+        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId) { enabled ->
+            vision.setAprilTagsEnabled(enabled)
+        }
         intake = Intake()
         flywheel = FlyWheel()
         loader = Loader().also { it.home() }
@@ -167,6 +170,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                 telemetry.update()
 
                 // ---- PHASE 1: COLLECT (planner-driven, memory-backed) ----
+                hive.aprilTagEnabled = false
                 BlackBox.event("phase", "name" to "1-collect")
                 val maxToCollect = inventory.remainingCapacity()
                 val collected = collectBalls(
@@ -207,6 +211,7 @@ class BioBuzzAutonomous : LinearOpMode() {
 
                 // ---- PHASE 3 + 4: ALIGN + FIRE (only with balls to shoot) ----
                 if (!inventory.isEmpty()) {
+                    hive.aprilTagEnabled = true
                     telemetry.addLine("PHASE 3: hive alignment")
                     BlackBox.event("phase", "name" to "3-align")
                     flywheel.spinToRpm(
@@ -238,6 +243,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                         telemetry.update()
                     }
                     flywheel.stop()
+                    hive.aprilTagEnabled = false
                 } else if (!clock.fits(MIN_CYCLE_REMAINING_SEC)) {
                     // Nothing collected and no time for another try: park.
                     break
@@ -265,6 +271,7 @@ class BioBuzzAutonomous : LinearOpMode() {
             )
         } finally {
             // Always leave the robot safe, no matter where the phases exit.
+            hive.aprilTagEnabled = false
             drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
             intake.stop()
             flywheel.stop()

@@ -7,6 +7,7 @@ import dev.nextftc.hardware.actuators.NextMotor
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.vision.CameraId
 import org.firstinspires.ftc.teamcode.vision.VisionConfig
+import org.firstinspires.ftc.teamcode.vision.VisionShutdown
 import org.firstinspires.ftc.teamcode.vision.VisionSubsystem
 import org.firstinspires.ftc.teamcode.vision.VisionTuning
 import org.firstinspires.ftc.vision.VisionPortal
@@ -55,6 +56,8 @@ class VisualLocalizationTest : LinearOpMode() {
             hardwareMap,
             extraUpProcessors = listOf(FrameGrabProcessor("UP")),
             extraFrontProcessors = listOf(FrameGrabProcessor("FRONT")),
+            localizationInitiallyEnabled = true,
+            previewInitiallyEnabled = true,
         )
 
         telemetry.addLine("Vision test initialized. Watch the camera previews:")
@@ -246,8 +249,9 @@ class CameraCalibrationOpMode : LinearOpMode() {
             telemetry.update()
         }
 
-        upPortal.close()
-        frontPortal.close()
+        VisionShutdown.close(listOf(upPortal, frontPortal)) {
+            floorTargets.processors.forEach { runCatching { (it as? AutoCloseable)?.close() } }
+        }
     }
 
     // ---------------- helpers ----------------
@@ -595,6 +599,7 @@ class NnTestOpMode : LinearOpMode() {
             hardwareMap,
             extraUpProcessors = emptyList(),
             extraFrontProcessors = ballLocator.processors + detector,
+            previewInitiallyEnabled = true,
         )
 
         telemetry.addData("Detector", if (detector.loaded) "model loaded" else "no model file")
@@ -605,6 +610,12 @@ class NnTestOpMode : LinearOpMode() {
 
         while (opModeIsActive()) {
             vision.periodic()
+            vision.addTelemetry(telemetry)
+            telemetry.addData("HSV processing", "%.2f ms".format(ballLocator.processingMs()))
+            telemetry.addData(
+                "NN worker",
+                "%.1f ms | dropped %d".format(detector.inferenceMs(), detector.droppedFrames()),
+            )
 
             val targets = ballLocator.visibleTargets()
             val nn = NeuralReferee.latest()

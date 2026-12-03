@@ -8,12 +8,12 @@ import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibra
 import org.firstinspires.ftc.teamcode.vision.CameraId
 import org.firstinspires.ftc.teamcode.vision.DownCameraGeometry
 import org.firstinspires.ftc.teamcode.vision.VisionConfig
+import org.firstinspires.ftc.teamcode.vision.VisionTuning
 import org.firstinspires.ftc.vision.VisionProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagClusterDetection
 import org.firstinspires.ftc.vision.apriltag.AprilTagDetection
 import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagSingleDetection
-import org.firstinspires.ftc.vision.opencv.ColorBlobLocatorProcessor
 import org.opencv.core.Mat
 import org.opencv.core.Point
 import java.util.Locale
@@ -117,14 +117,27 @@ data class HiveTarget(
  *     bearing = atan(pixel offset / focal). Works with no library metadata;
  *     only fires when tags are reported as singles (custom tag setups).
  */
+internal fun aprilTagCaptureIsFresh(
+    capturedNanos: Long,
+    enabledSinceNanos: Long,
+    nowNanos: Long,
+    maximumAgeNanos: Long,
+): Boolean = capturedNanos >= enabledSinceNanos && capturedNanos <= nowNanos &&
+    nowNanos - capturedNanos <= maximumAgeNanos
+
 class HiveScoring(
     private val aprilTagProcessor: AprilTagProcessor,
     /** Which camera the tags actually run on — in single-camera mode the
      *  FRONT camera carries them and its intrinsics must be used. */
     cameraId: CameraId = CameraId.UP,
+    private val onEnabledChanged: (Boolean) -> Unit = {},
 ) {
 
     private val upIntrinsics = VisionConfig.calibrationFor(cameraId).intrinsics
+    private var cachedTeam: TeamColor? = null
+    private var cachedClusters: Set<String> = emptySet()
+    private var cachedTagIds: Set<Int> = emptySet()
+    private var enabledSinceNanos = 0L
 
     /**
      * When false, [update] returns null immediately WITHOUT querying the
@@ -132,7 +145,13 @@ class HiveScoring(
      * the hive (the align assist / the ALIGN phase); leaving it on all match
      * costs a camera-processor scan per loop for a result nobody reads.
      */
-    var aprilTagEnabled = true
+    var aprilTagEnabled = false
+        set(value) {
+            if (field == value) return
+            field = value
+            enabledSinceNanos = System.nanoTime()
+            onEnabledChanged(value)
+        }
 
     /**
      * Latest hive target for the SELECTED ALLIANCE ([SELECTED_TEAM], picked
@@ -143,8 +162,14 @@ class HiveScoring(
     fun update(): HiveTarget? {
         if (!aprilTagEnabled) return null
         val team = SELECTED_TEAM
-        val ourClusters = teamClusterNames(team)
-        val ourIds = teamTagIds(team).toHashSet()
+        if (cachedTeam != team) {
+            cachedTeam = team
+            cachedClusters = teamClusterNames(team)
+            cachedTagIds = teamTagIds(team).toHashSet()
+        }
+        val ourClusters = cachedClusters
+        val ourIds = cachedTagIds
+        val now = System.nanoTime()
 
         // The detections list is owned by the vision thread — snapshot defensively.
         val tags = try {
@@ -159,6 +184,16 @@ class HiveScoring(
         var bestCluster: HiveTarget? = null
         var bestSingle: HiveTarget? = null
         for (tag in tags) {
+            val captured = tag.frameAcquisitionNanoTime
+            if (!aprilTagCaptureIsFresh(
+                    captured,
+                    enabledSinceNanos,
+                    now,
+                    (VisionTuning.CONF_STALE_AFTER_MS * 1e6).toLong(),
+                )
+            ) {
+                continue
+            }
             when (tag) {
                 is AprilTagClusterDetection -> {
                     if (tag.metadata?.shortName !in ourClusters) continue
@@ -354,7 +389,7 @@ data class BallTarget(
 )
 
 /**
- * Wraps the pollen/nectar/flower ColorBlobLocatorProcessors so a single
+ * Wraps the consolidated multi-color processor so one HSV conversion
  * instance feeds the FRONT portal AND provides targeting queries:
  *  - [nearestBall]      — teleop capture assist target (closest floor ball)
  *  - [bestBall]         — capacity-aware PRIORITY target for autonomous
@@ -366,50 +401,25 @@ data class BallTarget(
  */
 class BallLocator {
 
-    private class CaptureClock : VisionProcessor {
-        @Volatile var captureNanos = 0L
-        override fun init(width: Int, height: Int, calibration: CameraCalibration?) {}
-        override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
-            captureNanos = captureTimeNanos
-            return null
-        }
-        override fun onDrawFrame(
-            canvas: Canvas?,
-            onscreenWidth: Int,
-            onscreenHeight: Int,
-            scaleBmpPxToCanvasPx: Float,
-            scaleCanvasDensity: Float,
-            userContext: Any?,
-        ) {}
-    }
-
-    private data class Source(
-        val proc: ColorBlobLocatorProcessor,
-        val label: String,
-        val widthMm: Double,
-        val isBall: Boolean,
+    private val colorProcessor = MultiColorBallProcessor(
+        listOf(
+            ColorBlobSource("Pollen", POLLEN_PHYSICAL_WIDTH_MM, true, false, HiveScoringConfig.MIN_BLOB_AREA_PX, listOf(POLLEN_HSV_BAND)),
+            ColorBlobSource("Nectar Blue", NECTAR_PHYSICAL_WIDTH_MM, true, false, HiveScoringConfig.MIN_BLOB_AREA_PX, listOf(NECTAR_BLUE_HSV_BAND)),
+            ColorBlobSource("Nectar Red", NECTAR_PHYSICAL_WIDTH_MM, true, false, HiveScoringConfig.MIN_BLOB_AREA_PX, listOf(NECTAR_RED_HSV_BAND, NECTAR_RED_WRAP_HSV_BAND)),
+            ColorBlobSource("Flower", FLOWER_PHYSICAL_WIDTH_MM, false, false, HiveScoringConfig.MIN_BLOB_AREA_PX, listOf(FLOWER_GREEN_HSV_BAND)),
+            ColorBlobSource("Robot", ROBOT_PHYSICAL_WIDTH_MM, false, true, MIN_ROBOT_CONTOUR_AREA, listOf(ROBOT_DARK_HSV_BAND)),
+        ),
     )
 
-    private val pollen = source(POLLEN_HSV_RANGE, "Pollen", POLLEN_PHYSICAL_WIDTH_MM, isBall = true)
-    private val nectarBlue = source(NECTAR_BLUE_HSV_RANGE, "Nectar Blue", NECTAR_PHYSICAL_WIDTH_MM, isBall = true)
-    private val nectarRed = source(NECTAR_RED_HSV_RANGE, "Nectar Red", NECTAR_PHYSICAL_WIDTH_MM, isBall = true)
-    // Second half of the wrapping red hue band (H 168-180) — same label so it
-    // is indistinguishable from the primary red source downstream.
-    private val nectarRedWrap = source(NECTAR_RED_WRAP_HSV_RANGE, "Nectar Red", NECTAR_PHYSICAL_WIDTH_MM, isBall = true)
-    private val flower = source(FLOWER_GREEN_HSV_RANGE, "Flower", FLOWER_PHYSICAL_WIDTH_MM, isBall = false)
+    private data class TargetCache(
+        val captureTimeNanos: Long,
+        val targets: List<BallTarget>,
+        val robots: List<BallTarget>,
+    )
 
-    /**
-     * Opponent robots: large dark blobs (same idea as VisionSystem's
-     * robotDetector) — feeds the WorldModel's opponent tracking so the
-     * StrategicPlanner can discount balls they'll reach first.
-     */
-    private val robotDetector = ColorBlobLocatorProcessor.Builder()
-        .setTargetColorRange(ROBOT_DARK_HSV_RANGE)
-        .setContourMode(ColorBlobLocatorProcessor.ContourMode.EXTERNAL_ONLY)
-        .setDrawContours(false)
-        .build()
+    @Volatile
+    private var targetCache: TargetCache? = null
 
-    private val captureClock = CaptureClock()
     private val groundGeometry = VisionConfig.FRONT_CAMERA.let { camera ->
         DownCameraGeometry(
             focalLengthPx = camera.intrinsics.focalLengthPx,
@@ -424,29 +434,13 @@ class BallLocator {
         )
     }
 
-    /** Add these to the FRONT camera portal. */
-    val processors = listOf(
-        captureClock, pollen.proc, nectarBlue.proc, nectarRed.proc, nectarRedWrap.proc,
-        flower.proc, robotDetector,
-    )
+    val processors = listOf(colorProcessor)
+
+    fun processingMs(): Double = colorProcessor.processingMs()
 
     fun nearBallBlindDistanceCm(): Double? = groundGeometry.nearBlindDistanceCm(
         GROUND_CAM_HEIGHT,
         targetHeightCm = POLLEN_PHYSICAL_WIDTH_MM / 20.0,
-    )
-
-    private fun source(
-        range: org.firstinspires.ftc.vision.opencv.ColorRange,
-        label: String,
-        widthMm: Double,
-        isBall: Boolean,
-    ) = Source(
-        ColorBlobLocatorProcessor.Builder()
-            .setTargetColorRange(range)
-            .setContourMode(ColorBlobLocatorProcessor.ContourMode.EXTERNAL_ONLY)
-            .setDrawContours(true)
-            .build(),
-        label, widthMm, isBall,
     )
 
     /** All currently visible, non-noise targets (floor balls + flowers),
@@ -454,44 +448,41 @@ class BallLocator {
      *  pass straight through; REFEREE removes uncorroborated blobs; PRIMARY
      *  can also add detector-only finds). */
     fun visibleTargets(): List<BallTarget> {
+        val frame = colorProcessor.snapshot()
+        val captureNanos = frame.captureTimeNanos
+        targetCache?.takeIf { it.captureTimeNanos == captureNanos }?.let { return it.targets }
         val out = mutableListOf<BallTarget>()
-        val captureNanos = captureClock.captureNanos
-        for (src in listOf(pollen, nectarBlue, nectarRed, nectarRedWrap, flower)) {
-            val blobs = try {
-                src.proc.blobs.toList()
-            } catch (_: Exception) {
-                emptyList()
-            }
-            for (blob in blobs) {
-                if (blob.contourArea.toDouble() < HiveScoringConfig.MIN_BLOB_AREA_PX) continue
-                val box = blob.boxFit
-                val pixelWidth = max(box.size.width, box.size.height)
-                if (pixelWidth < 2.0) continue
-                val targetHeightCm = if (src.isBall) src.widthMm / 20.0 else 0.0
-                val point = groundGeometry.groundPoint(box.center.x, box.center.y, targetHeightCm) ?: continue
-                val halfExtent = pixelWidth / 2.0
-                val clipped = box.center.x - halfExtent <= 1.0 ||
-                    box.center.x + halfExtent >= GROUND_CAM_WIDTH - 1.0 ||
-                    box.center.y - halfExtent <= 1.0 ||
-                    box.center.y + halfExtent >= GROUND_CAM_HEIGHT - 1.0
-                val baseSigma = if (clipped) WM_CLIPPED_MEASUREMENT_SIGMA_CM else WM_MEASUREMENT_SIGMA_CM
+        for (blob in frame.blobs) {
+            if (blob.isRobot) continue
+            val box = blob.box
+            val pixelWidth = max(box.width, box.height)
+            if (pixelWidth < 2.0) continue
+            val targetHeightCm = if (blob.isBall) blob.widthMm / 20.0 else 0.0
+            val point = groundGeometry.groundPoint(box.centerX, box.centerY, targetHeightCm) ?: continue
+            val halfExtent = pixelWidth / 2.0
+            val clipped = box.centerX - halfExtent <= 1.0 ||
+                box.centerX + halfExtent >= GROUND_CAM_WIDTH - 1.0 ||
+                box.centerY - halfExtent <= 1.0 ||
+                box.centerY + halfExtent >= GROUND_CAM_HEIGHT - 1.0
+            val baseSigma = if (clipped) WM_CLIPPED_MEASUREMENT_SIGMA_CM else WM_MEASUREMENT_SIGMA_CM
 
-                out.add(
-                    BallTarget(
-                        label = src.label,
-                        distanceCm = point.distanceCm,
-                        bearingDeg = point.bearingDeg,
-                        screenX = box.center.x,
-                        screenY = box.center.y,
-                        contourArea = blob.contourArea.toDouble(),
-                        captureTimeNanos = captureNanos,
-                        positionSigmaCm = baseSigma + point.distanceCm * WM_RANGE_SIGMA_FRACTION,
-                        clipped = clipped,
-                    ),
-                )
-            }
+            out.add(
+                BallTarget(
+                    label = blob.label,
+                    distanceCm = point.distanceCm,
+                    bearingDeg = point.bearingDeg,
+                    screenX = box.centerX,
+                    screenY = box.centerY,
+                    contourArea = blob.contourArea,
+                    captureTimeNanos = captureNanos,
+                    positionSigmaCm = baseSigma + point.distanceCm * WM_RANGE_SIGMA_FRACTION,
+                    clipped = clipped,
+                ),
+            )
         }
-        return NeuralReferee.filter(out)
+        val targets = NeuralReferee.filter(out)
+        targetCache = TargetCache(captureNanos, targets, robotTargets(frame))
+        return targets
     }
 
     private fun balls(): List<BallTarget> = visibleTargets().filter { it.label != "Flower" }
@@ -510,28 +501,29 @@ class BallLocator {
      * with the known robot width.
      */
     fun visibleRobots(): List<BallTarget> {
+        visibleTargets()
+        return targetCache?.robots ?: emptyList()
+    }
+
+    private fun robotTargets(frame: ColorBlobFrame): List<BallTarget> {
+        val captureNanos = frame.captureTimeNanos
         val out = mutableListOf<BallTarget>()
-        val blobs = try {
-            robotDetector.blobs.toList()
-        } catch (_: Exception) {
-            emptyList()
-        }
-        for (blob in blobs) {
-            if (blob.contourArea.toDouble() < MIN_ROBOT_CONTOUR_AREA) continue
-            val box = blob.boxFit
-            val pixelWidth = max(box.size.width, box.size.height)
+        for (blob in frame.blobs) {
+            if (!blob.isRobot) continue
+            val box = blob.box
+            val pixelWidth = max(box.width, box.height)
             if (pixelWidth < 2.0) continue
             out.add(
                 BallTarget(
-                    label = "Robot",
-                    distanceCm = C270_FOCAL_LENGTH_PIXELS * ROBOT_PHYSICAL_WIDTH_MM / pixelWidth / 10.0,
+                    label = blob.label,
+                    distanceCm = C270_FOCAL_LENGTH_PIXELS * blob.widthMm / pixelWidth / 10.0,
                     bearingDeg = Math.toDegrees(
-                        atan2(box.center.x - GROUND_CAM_WIDTH / 2.0, C270_FOCAL_LENGTH_PIXELS),
+                        atan2(box.centerX - GROUND_CAM_WIDTH / 2.0, C270_FOCAL_LENGTH_PIXELS),
                     ),
-                    screenX = box.center.x,
-                    screenY = box.center.y,
-                    contourArea = blob.contourArea.toDouble(),
-                    captureTimeNanos = captureClock.captureNanos,
+                    screenX = box.centerX,
+                    screenY = box.centerY,
+                    contourArea = blob.contourArea,
+                    captureTimeNanos = captureNanos,
                     positionSigmaCm = WM_CLIPPED_MEASUREMENT_SIGMA_CM,
                 ),
             )

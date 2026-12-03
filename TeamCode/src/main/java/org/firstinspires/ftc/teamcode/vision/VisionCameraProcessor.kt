@@ -13,8 +13,8 @@ import kotlin.math.min
 
 /**
  * FTC SDK VisionProcessor running the full per-camera pipeline on the VISION
- * thread (VisionPortal worker), so the NextFTC/OpMode loop is never blocked by
- * image processing:
+ * thread only while guidance/fusion needs it; disabled frames cost one counter
+ * update and return immediately. The NextFTC/OpMode loop is never blocked:
  *
  *   camera frame -> Shi-Tomasi detection -> pyramidal LK tracking
  *     -> RANSAC static-scene fit -> visual motion estimate
@@ -24,7 +24,14 @@ import kotlin.math.min
  * stale ones by timestamp. Both cameras run one of these, feeding ONE
  * [HybridPoseEstimator]; a blocked/failed camera simply stops publishing.
  */
-class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, AutoCloseable {
+class VisionCameraProcessor(
+    private val cameraId: CameraId,
+    initiallyEnabled: Boolean = false,
+    debugOverlayEnabled: Boolean = false,
+) : VisionProcessor, AutoCloseable {
+
+    @Volatile
+    private var debugOverlayEnabled = debugOverlayEnabled
 
     private val calibration = VisionConfig.calibrationFor(cameraId)
     private val tracker = OpticalFlowTracker(cameraId)
@@ -47,10 +54,17 @@ class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, A
         robotPoseRef.set(pose)
     }
 
+    @Volatile
+    private var processingEnabled = initiallyEnabled
+    private val resetRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** Vision-thread-only counters (processFrame is single-threaded per portal). */
     private var frameCounter = 0
+    private var lastCaptureNanos = 0L
+    private var captureFpsEma = 0.0
     private var lastProcessNanos = 0L
     private var fpsEma = 0.0
+    private var processMsEma = 0.0
     private var confidenceEma = 0.0
 
     /** Debug drawing state (created lazily on the UI thread). */
@@ -67,7 +81,15 @@ class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, A
     override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
         val img = frame ?: return null
 
-        // Bounded processing: process only every Nth frame.
+        if (resetRequested.getAndSet(false)) reset()
+        if (lastCaptureNanos != 0L && captureTimeNanos > lastCaptureNanos) {
+            val instant = 1e9 / (captureTimeNanos - lastCaptureNanos)
+            captureFpsEma = if (captureFpsEma == 0.0) instant else 0.9 * captureFpsEma + 0.1 * instant
+        }
+        lastCaptureNanos = captureTimeNanos
+        if (!processingEnabled) return null
+
+        val startedNanos = System.nanoTime()
         frameCounter++
         if (VisionTuning.PROCESS_EVERY_NTH_FRAME > 1 &&
             frameCounter % VisionTuning.PROCESS_EVERY_NTH_FRAME != 0
@@ -131,6 +153,8 @@ class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, A
             landmarks = landmarkTracker.snapshot(captureTimeNanos),
         )
         latest.set(observation)
+        val elapsedMs = (System.nanoTime() - startedNanos) / 1e6
+        processMsEma = if (processMsEma == 0.0) elapsedMs else 0.9 * processMsEma + 0.1 * elapsedMs
         return observation
     }
 
@@ -154,12 +178,32 @@ class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, A
     /** Latest immutable snapshot (thread-safe; null before the first frame). */
     fun latestObservation(): CameraObservation? = latest.get()
 
+    fun captureFps(): Double = captureFpsEma
+
+    fun processingMs(): Double = processMsEma
+
+    fun isProcessingEnabled(): Boolean = processingEnabled
+
+    fun setDebugOverlayEnabled(enabled: Boolean) {
+        debugOverlayEnabled = enabled
+    }
+
+    fun setProcessingEnabled(enabled: Boolean) {
+        if (processingEnabled == enabled) return
+        processingEnabled = enabled
+        latest.set(null)
+        resetRequested.set(true)
+    }
+
     fun reset() {
         tracker.reset()
         latest.set(null)
         frameCounter = 0
+        lastCaptureNanos = 0L
+        captureFpsEma = 0.0
         lastProcessNanos = 0L
         fpsEma = 0.0
+        processMsEma = 0.0
         confidenceEma = 0.0
     }
 
@@ -187,7 +231,7 @@ class VisionCameraProcessor(private val cameraId: CameraId) : VisionProcessor, A
         scaleCanvasDensity: Float,
         userContext: Any?,
     ) {
-        if (!VisionTuning.DEBUG_OVERLAY) return
+        if (!debugOverlayEnabled || !VisionTuning.DEBUG_OVERLAY) return
         val c = canvas ?: return
         val obs = userContext as? CameraObservation ?: return
 

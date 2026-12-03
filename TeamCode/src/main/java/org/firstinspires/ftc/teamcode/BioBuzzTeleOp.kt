@@ -58,8 +58,8 @@ import kotlin.math.max
  *   (idle)                       flywheel stays PRIMED at FLYWHEEL_PRIME_RPM
  *                                (see globals.kt) so spin-up to a shot is quick.
  *
- * The DS preview shows the hive distance/angle live (TagInfoOverlay) and the
- * ball blobs; telemetry mirrors everything.
+ * D-pad Up toggles the full DS preview (hive, feature, and exact blob overlays).
+ * It starts paused to leave CPU/USB budget for camera processing.
  */
 @TeleOp(name = "BioBuzz TeleOp", group = "TeleOp")
 class BioBuzzTeleOp : LinearOpMode() {
@@ -81,6 +81,7 @@ class BioBuzzTeleOp : LinearOpMode() {
     private var useJjDrive = false
     private var lastJjToggleBtn = false
     private var lastStallReset = false
+    private var lastPreviewToggle = false
     private val anchorBudget = BoundedIntervention((ANCHOR_MAX_MS * 1e6).toLong())
     private val poseHoldBudget = BoundedIntervention((TELEOP_HOLD_MAX_MS * 1e6).toLong())
     private val interventionLockout = InterventionLockout()
@@ -129,6 +130,7 @@ class BioBuzzTeleOp : LinearOpMode() {
         if (hw.vision) {
             val aprilTagProcessor = AprilTagProcessor.Builder()
                 .setDrawTagOutline(true)
+                .setNumThreads(1)
                 .setDrawAxes(false)
                 .build()
             tagOverlay = TagInfoOverlay()
@@ -142,7 +144,9 @@ class BioBuzzTeleOp : LinearOpMode() {
                 extraFrontProcessors = ballLocator.processors +
                     FrameGrabProcessor("FRONT") + nnDetector,
             )
-            hive = HiveScoring(aprilTagProcessor, vision!!.aprilTagCameraId)
+            hive = HiveScoring(aprilTagProcessor, vision!!.aprilTagCameraId) { enabled ->
+                vision.setAprilTagsEnabled(enabled)
+            }
         }
         val cfg = HiveScoringConfig
 
@@ -159,15 +163,21 @@ class BioBuzzTeleOp : LinearOpMode() {
         var clockStart = -1.0
         var lastShadowNanos = 0L
         var lastLogNanos = 0L
+        val telemetryGate = RateGate(100_000_000L)
 
         // ---- INIT: pick your alliance before the match starts ----
         // D-pad LEFT = RED, D-pad RIGHT = BLUE. HiveScoring only ever targets
         // the selected alliance's hives, so this must match the match sheet.
         while (!isStarted && !isStopRequested) {
+            if (gamepad1.dpad_up && !lastPreviewToggle) {
+                vision?.let { v -> v.setPreviewEnabled(!v.previewEnabled()) }
+            }
+            lastPreviewToggle = gamepad1.dpad_up
             if (gamepad1.dpad_left) SELECTED_TEAM = TeamColor.RED
             else if (gamepad1.dpad_right) SELECTED_TEAM = TeamColor.BLUE
 
             telemetry.addLine("BioBuzz TeleOp: LB=capture assist  RB=shoot assist")
+            telemetry.addLine("D-pad UP: toggle full camera preview (off = maximum FPS)")
             telemetry.addData("Cameras", vision?.cameraMode ?: "NO CAMERAS — vision inactive")
             telemetry.addData("ALLIANCE", SELECTED_TEAM.name)
             telemetry.addLine("Select with D-pad: LEFT = RED, RIGHT = BLUE")
@@ -203,6 +213,10 @@ class BioBuzzTeleOp : LinearOpMode() {
             // Drive scheme toggle: Y swaps between main (vision-assist) and JJ (raw stick) driving
             if (gamepad1.y && !lastJjToggleBtn) useJjDrive = !useJjDrive
             lastJjToggleBtn = gamepad1.y
+            if (gamepad1.dpad_up && !lastPreviewToggle) {
+                vision?.let { v -> v.setPreviewEnabled(!v.previewEnabled()) }
+            }
+            lastPreviewToggle = gamepad1.dpad_up
 
             // Raw stick snapshot for JJ scheme (bypasses all drive assists)
             val jjForward = forward
@@ -599,15 +613,18 @@ class BioBuzzTeleOp : LinearOpMode() {
             }
             vision?.periodic()
 
-            if (manualOnly) {
-                telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
-                telemetry.addLine("-> MANUAL ONLY mode")
-                telemetry.addData("Missing", hw.missingList.joinToString(", "))
+            val now = System.nanoTime()
+            val telemetryDue = telemetryGate.tryAcquire(now)
+            if (telemetryDue) {
+                if (manualOnly) {
+                    telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
+                    telemetry.addLine("-> MANUAL ONLY mode")
+                    telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                }
+                hive?.addTelemetry(telemetry, target)
             }
-            hive?.addTelemetry(telemetry, target)
 
             // ---- Black Box + SHADOW PLANNER (observes, never acts) ----
-            val now = System.nanoTime()
             if (vision != null && ballLocator != null &&
                 now - lastShadowNanos > 1_000_000_000L
             ) {
@@ -639,59 +656,60 @@ class BioBuzzTeleOp : LinearOpMode() {
                 )
                 shadowWorld.logToBlackBox()
             }
-            if (flywheel.stalled) {
-                telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
-            }
-            if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
-            if (anchorPaused) telemetry.addLine("ANCHOR PAUSED — release and move sticks to re-arm")
-            if (poseHoldPaused) telemetry.addLine("POSE HOLD PAUSED — release and move sticks to re-arm")
-            telemetry.addData("LOADER", "%d strokes fired".format(loader.strokeCount))
-
-            telemetry.addData(
-                "FLYWHEEL",
-                "cmd %.0f  L %.0f  R %.0f RPM  %s".format(
-                    shootingRpm,
-                    flywheel.measuredLeftRpm(),
-                    flywheel.measuredRightRpm(),
-                    if (readyToFire) "AT SPEED" else "spinning up",
-                ),
-            )
-            val ball = if (vision != null) ballLocator?.nearestBall() else null
-            if (ball != null) {
+            if (telemetryDue) {
+                if (flywheel.stalled) {
+                    telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
+                }
+                if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
+                if (anchorPaused) telemetry.addLine("ANCHOR PAUSED — release and move sticks to re-arm")
+                if (poseHoldPaused) telemetry.addLine("POSE HOLD PAUSED — release and move sticks to re-arm")
+                telemetry.addData("LOADER", "%d strokes fired".format(loader.strokeCount))
                 telemetry.addData(
-                    "BALL ${ball.label}",
-                    "%.1f cm, %.1f deg".format(ball.distanceCm, ball.bearingDeg),
-                )
-            } else if (!manualOnly) {
-                telemetry.addData("BALL", "none visible")
-            }
-            telemetry.addData(
-                "Assists",
-                if (manualOnly) "OFF (manual only)"
-                else if (alignAssist) "SHOOT"
-                else if (gamepad1.left_bumper) "CAPTURE" else "off",
-            )
-            if (locator != null) {
-                telemetry.addData(
-                    "Drive mode",
-                    if (useJjDrive) "JJ (raw stick) | Y toggles"
-                    else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".format(
-                        if (fieldCentric) "FIELD-CENTRIC" else "robot-centric",
-                        if (poseHold && stillPose != null) " [HOLDING]" else "",
-                        if (poseHold) "ON" else "OFF",
+                    "FLYWHEEL",
+                    "cmd %.0f  L %.0f  R %.0f RPM  %s".format(
+                        shootingRpm,
+                        flywheel.measuredLeftRpm(),
+                        flywheel.measuredRightRpm(),
+                        if (readyToFire) "AT SPEED" else "spinning up",
                     ),
                 )
+                val ball = if (vision != null) ballLocator?.nearestBall() else null
+                if (ball != null) {
+                    telemetry.addData(
+                        "BALL ${ball.label}",
+                        "%.1f cm, %.1f deg".format(ball.distanceCm, ball.bearingDeg),
+                    )
+                } else if (!manualOnly) {
+                    telemetry.addData("BALL", "none visible")
+                }
                 telemetry.addData(
-                    "Pose",
-                    "(%.2f, %.2f) %.1f deg | loc: %s".format(
-                        locator.pose.position.x, locator.pose.position.y,
-                        Math.toDegrees(locator.pose.heading.toDouble()),
-                        if (locator.usingDeadWheels) "dead wheels" else "drive motors",
-                    ),
+                    "Assists",
+                    if (manualOnly) "OFF (manual only)"
+                    else if (alignAssist) "SHOOT"
+                    else if (gamepad1.left_bumper) "CAPTURE" else "off",
                 )
+                if (locator != null) {
+                    telemetry.addData(
+                        "Drive mode",
+                        if (useJjDrive) "JJ (raw stick) | Y toggles"
+                        else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".format(
+                            if (fieldCentric) "FIELD-CENTRIC" else "robot-centric",
+                            if (poseHold && stillPose != null) " [HOLDING]" else "",
+                            if (poseHold) "ON" else "OFF",
+                        ),
+                    )
+                    telemetry.addData(
+                        "Pose",
+                        "(%.2f, %.2f) %.1f deg | loc: %s".format(
+                            locator.pose.position.x, locator.pose.position.y,
+                            Math.toDegrees(locator.pose.heading.toDouble()),
+                            if (locator.usingDeadWheels) "dead wheels" else "drive motors",
+                        ),
+                    )
+                }
+                vision?.addTelemetry(telemetry)
+                telemetry.update()
             }
-            vision?.addTelemetry(telemetry)
-            telemetry.update()
         }
 
         // ---- stop cleanly ----
