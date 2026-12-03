@@ -292,7 +292,8 @@ const val INTAKE_JAM_CURRENT_A = 3.5      // amps above this (while spinning) = 
 const val INTAKE_JAM_SUSTAIN_MS = 300.0   // current must stay high this long
 const val INTAKE_COUGH_MS = 450.0         // reverse pulse to clear a jam
 const val INTAKE_MAX_COUGHS_PER_JAM = 3  // give up after this many reverse pulses
-const val TILT_GUARD_DEG = 28.0           // cut drive power beyond this pitch/roll
+const val TILT_GUARD_ENABLED = false     // automatic motor cutoff disabled; tilt telemetry remains available
+const val TILT_GUARD_DEG = 28.0           // used only when TILT_GUARD_ENABLED is true
 
 // Shadow mode: the planner watches human teleop and logs what it WOULD do.
 const val SHADOW_PLANNER_ENABLED = true

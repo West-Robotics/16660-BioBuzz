@@ -1388,7 +1388,7 @@ With no cameras the assists are simply absent — the robot still drives.
 | Robot creeps when the sticks are centred | Pose hold is on and the pose is drifting | Toggle pose hold off (**R**-stick button) |
 | Robot drifts sideways when driving | Mecanum slip, or a binding wheel | Chapter 12.2 |
 | Assists do nothing | Cameras missing or not seeing anything | Chapter 9 |
-| Robot cuts power suddenly | Tilt guard tripped (robot tilted) | Chapter 12.10 |
+| Robot cuts power suddenly | Tilt guard tripped (only if `TILT_GUARD_ENABLED = true`) | Chapter 12.10 |
 | Robot shakes / oscillates | Too much pose hold, or bad odometry | Turn pose hold off; check odometry (6.3) |
 
 ## 11.6 Teleop tuning constants
@@ -1539,12 +1539,13 @@ adb logcat -d -t 400 | grep -iE "FATAL EXCEPTION|AndroidRuntime"
 
 **Symptom:** drive power drops to zero unexpectedly.
 
-**Cause:** the tilt guard. If the robot is tilted more than `TILT_GUARD_DEG`
-(28°), the code cuts drive power — this prevents the robot from driving off
-the field.
+**Cause:** if `TILT_GUARD_ENABLED = true`, tilting more than `TILT_GUARD_DEG`
+(28°) cuts drive power. The automatic cutoff is **disabled by default** because
+it false-tripped too often; tilt-angle telemetry remains available.
 
-**Fix:** put the robot flat. If it happens on flat ground, the IMU orientation
-is wrong (Chapter 5.6).
+**Fix:** put the robot flat. If you re-enable the cutoff and it trips on flat
+ground, validate the IMU orientation first (Chapter 5.6). Re-enable only after
+repeated level-ground and controlled-tilt tests behave correctly.
 
 ## 12.11 "The battery is low / the robot is slow"
 
@@ -1924,7 +1925,8 @@ INTAKE_JAM_CURRENT_A = 3.5
 INTAKE_JAM_SUSTAIN_MS = 300.0
 INTAKE_COUGH_MS = 450.0
 INTAKE_MAX_COUGHS_PER_JAM = 3
-TILT_GUARD_DEG = 28.0
+TILT_GUARD_ENABLED = false  // automatic cutoff disabled; tilt telemetry remains
+TILT_GUARD_DEG = 28.0       // threshold only if the cutoff is re-enabled
 ```
 
 ## 14.10 World model (`globals.kt`)

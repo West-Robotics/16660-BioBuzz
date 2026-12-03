@@ -217,9 +217,9 @@ class IntakeJamGuard(private val intake: Intake) {
 }
 
 /**
- * Watches chassis tilt from the Control/Expansion Hub IMU. Beyond TILT_GUARD_DEG
- * the robot is on its way over — the guard reports it and callers cut drive
- * power instantly (a human can't react to a tilt fast enough to matter).
+ * Watches chassis tilt from the Control/Expansion Hub IMU. When
+ * TILT_GUARD_ENABLED is true, callers cut drive beyond TILT_GUARD_DEG.
+ * Tilt telemetry remains available while the cutoff is disabled.
  */
 class TiltGuard(hardwareMap: HardwareMap) {
 
@@ -243,5 +243,5 @@ class TiltGuard(hardwareMap: HardwareMap) {
         }
     }
 
-    fun isTipping(): Boolean = tiltDeg() > TILT_GUARD_DEG
+    fun isTipping(): Boolean = TILT_GUARD_ENABLED && tiltDeg() > TILT_GUARD_DEG
 }

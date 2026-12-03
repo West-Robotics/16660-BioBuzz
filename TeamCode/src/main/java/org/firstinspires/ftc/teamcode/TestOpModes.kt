@@ -593,6 +593,7 @@ class NnTestOpMode : LinearOpMode() {
             return
         }
 
+        BlackBox.start(hardwareMap.appContext, "nn_test")
         ShotPredictor.ensureLoaded(hardwareMap.appContext)
         val ballLocator = BallLocator()
         val detector = DetectorProcessor(hardwareMap.appContext)
@@ -635,13 +636,13 @@ class NnTestOpMode : LinearOpMode() {
             cpuSnapshot?.let { cpu ->
                 telemetry.addData(
                     "CPU / heap MB",
-                    "%.0f%% | J %.0f N %s".format(
-                        cpu.processCpuPercent, cpu.javaHeapMb,
+                    "%s | J %.0f N %s".format(
+                        formatCpuPercent(cpu.processCpuPercent), cpu.javaHeapMb,
                         cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
                     ),
                 )
                 cpu.threads.take(3).forEach { thread ->
-                    telemetry.addData("CPU ${thread.name}", "%.0f%%".format(thread.cpuPercent))
+                    telemetry.addData("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
                 }
             }
             vision.addTelemetry(telemetry)
@@ -696,5 +697,6 @@ class NnTestOpMode : LinearOpMode() {
         }
 
         vision.close()
+        BlackBox.stop()
     }
 }

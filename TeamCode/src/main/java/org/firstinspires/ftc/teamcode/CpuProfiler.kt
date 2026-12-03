@@ -5,12 +5,12 @@ import java.io.File
 internal data class ThreadCpuSnapshot(
     val threadId: Int,
     val name: String,
-    val cpuPercent: Double,
+    val cpuPercent: Double?,
 )
 
 internal data class CpuSnapshot(
     val hasBaseline: Boolean,
-    val processCpuPercent: Double,
+    val processCpuPercent: Double?,
     val threads: List<ThreadCpuSnapshot>,
     val javaHeapMb: Double,
     val nativeHeapMb: Double?,
@@ -39,16 +39,20 @@ internal class ProcfsCpuProfiler(
         val processPercent = if (hasBaseline) {
             cpuPercent(process.ticks - previousProcessTicks, elapsed)
         } else {
-            0.0
+            null
         }
         val threads = currentThreads.values.map { current ->
-            val previousTicks = previousThreads[current.threadId]?.ticks ?: current.ticks
+            val previousTicks = previousThreads[current.threadId]?.ticks
             ThreadCpuSnapshot(
                 threadId = current.threadId,
                 name = current.name,
-                cpuPercent = if (hasBaseline) cpuPercent(current.ticks - previousTicks, elapsed) else 0.0,
+                cpuPercent = if (hasBaseline && previousTicks != null) {
+                    cpuPercent(current.ticks - previousTicks, elapsed)
+                } else {
+                    null
+                },
             )
-        }.sortedByDescending { it.cpuPercent }
+        }.sortedByDescending { it.cpuPercent ?: -1.0 }
 
         previousTimeNanos = now
         previousProcessTicks = process.ticks
@@ -88,3 +92,5 @@ internal class ProcfsCpuProfiler(
         }
     }
 }
+
+internal fun formatCpuPercent(percent: Double?): String = percent?.let { "%.0f%%".format(it) } ?: "warmup"

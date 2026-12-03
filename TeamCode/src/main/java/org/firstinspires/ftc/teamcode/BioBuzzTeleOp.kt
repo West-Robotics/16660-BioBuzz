@@ -729,14 +729,14 @@ class BioBuzzTeleOp : LinearOpMode() {
                 cpuSnapshot?.let { cpu ->
                     telemetry.addData(
                         "CPU / heap MB",
-                        "%.0f%% | J %.0f N %s".format(
-                            cpu.processCpuPercent,
+                        "%s | J %.0f N %s".format(
+                            formatCpuPercent(cpu.processCpuPercent),
                             cpu.javaHeapMb,
                             cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
                         ),
                     )
                     cpu.threads.take(2).forEach { thread ->
-                        telemetry.addData("CPU ${thread.name}", "%.0f%%".format(thread.cpuPercent))
+                        telemetry.addData("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
                     }
                 }
                 vision?.addTelemetry(telemetry)
