@@ -1189,6 +1189,21 @@ duplicate work and CPU contention:
 - TeleOp keeps every telemetry field but formats/transmits it at 10 Hz instead
   of rebuilding the dashboard every motor-control iteration.
 
+### Control Hub CPU profiling
+
+**BioBuzz TeleOp** and **Neural Net Test** sample Linux procfs once per second,
+showing total Robot Controller CPU, the hottest named threads, and Java/native
+heap use. The same data is written to Black Box `cpu` records. Percentages are
+multi-core, so over 100% is valid. **Neural Net Test** also breaks HSV time into
+conversion and the three most expensive color/robot contour passes.
+
+Collect at least 30 seconds during normal driving, then capture and shooting
+assists. Use those records to choose the next optimization. Do not remove
+OpenCV or TFLite merely because they are libraries: their hot operations are
+native and already optimized. Custom code is justified where it removes actual
+duplicate work, as with the shared HSV processor, not where it reimplements the
+same native algorithms with extra JNI overhead.
+
 **UP CAM fps** and **FRONT CAM fps** in telemetry report the complete portal
 rate, not a localization-only rate. **Neural Net Test** also reports HSV
 processing milliseconds, neural-worker inference time, and dropped worker frames.
@@ -1642,6 +1657,7 @@ code runs.
 │   ├── autonomy.kt                    # PhaseClock, ShooterModel, WorldModel (pure Kotlin)
 │   ├── BallPhysics.kt                 # Exact rolling-deceleration rollout
 │   ├── MultiColorBallProcessor.kt     # Shared HSV conversion + immutable contour snapshots
+│   ├── CpuProfiler.kt                 # Procfs process/thread CPU and heap profiling
 │   ├── RateGate.kt                    # Capture-time work acceptance rate limiting
 │   ├── BallTrackFilter.kt             # Position/velocity covariance filtering
 │   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine

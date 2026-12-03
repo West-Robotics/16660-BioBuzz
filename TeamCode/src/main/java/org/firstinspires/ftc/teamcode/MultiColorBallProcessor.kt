@@ -8,6 +8,7 @@ import org.firstinspires.ftc.vision.VisionProcessor
 import org.firstinspires.ftc.vision.opencv.ColorRange
 import org.firstinspires.ftc.vision.opencv.ColorSpace
 import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
@@ -47,6 +48,11 @@ data class ColorBlobSource(
 
 data class ColorBlobFrame(val captureTimeNanos: Long, val blobs: List<ColorBlob>)
 
+data class BlobProcessingBreakdown(
+    val hsvConversionMs: Double,
+    val sourceMs: Map<String, Double>,
+)
+
 /** One HSV conversion, shared masks, identical contour geometry, and explicit native cleanup. */
 class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : VisionProcessor, AutoCloseable {
     @Volatile
@@ -60,9 +66,21 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
     private var paint: Paint? = null
     private var closed = false
 
+    @Volatile
+    private var captureContours = true
+
+    @Volatile
+    private var breakdown = BlobProcessingBreakdown(0.0, emptyMap())
+
     fun snapshot(): ColorBlobFrame = snapshot
 
     fun processingMs(): Double = processingMsEma
+
+    fun processingBreakdown(): BlobProcessingBreakdown = breakdown
+
+    fun setContourOverlayEnabled(enabled: Boolean) {
+        captureContours = enabled
+    }
 
     override fun init(width: Int, height: Int, calibration: CameraCalibration?) {}
 
@@ -70,10 +88,13 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
         val input = frame ?: return null
         val startedNanos = System.nanoTime()
         Imgproc.cvtColor(input, hsv, Imgproc.COLOR_RGB2HSV)
+        val conversionMs = (System.nanoTime() - startedNanos) / 1e6
+        val sourceTimings = LinkedHashMap<String, Double>()
         val output = ArrayList<ColorBlob>()
         val contours = ArrayList<MatOfPoint>()
 
         for (source in sources) {
+            val sourceStartedNanos = System.nanoTime()
             val sourceOutput = ArrayList<ColorBlob>()
             for ((index, band) in source.bands.withIndex()) {
                 val destination = if (index == 0) mask else secondaryMask
@@ -85,12 +106,18 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
                 for (contour in contours) {
                     val area = Imgproc.contourArea(contour)
                     if (area >= source.minAreaPx) {
-                        val points = contour.toArray()
-                        val floatContour = MatOfPoint2f(*points)
-                        val pixels = DoubleArray(points.size * 2)
-                        for ((index, point) in points.withIndex()) {
-                            pixels[index * 2] = point.x
-                            pixels[index * 2 + 1] = point.y
+                        val floatContour = MatOfPoint2f()
+                        contour.convertTo(floatContour, CvType.CV_32F)
+                        val pixels = if (captureContours) {
+                            val points = floatContour.toArray()
+                            DoubleArray(points.size * 2).also { pixels ->
+                                for ((index, point) in points.withIndex()) {
+                                    pixels[index * 2] = point.x
+                                    pixels[index * 2 + 1] = point.y
+                                }
+                            }
+                        } else {
+                            EMPTY_PIXELS
                         }
                         try {
                             val box = Imgproc.minAreaRect(floatContour)
@@ -121,8 +148,10 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
             }
             sourceOutput.sortByDescending { it.contourArea }
             output.addAll(sourceOutput)
+            sourceTimings[source.label] = (System.nanoTime() - sourceStartedNanos) / 1e6
         }
         snapshot = ColorBlobFrame(captureTimeNanos, output)
+        breakdown = BlobProcessingBreakdown(conversionMs, sourceTimings)
         val elapsedMs = (System.nanoTime() - startedNanos) / 1e6
         processingMsEma = if (processingMsEma == 0.0) elapsedMs else 0.9 * processingMsEma + 0.1 * elapsedMs
         return null
@@ -145,6 +174,7 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
         scaleCanvasDensity: Float,
         userContext: Any?,
     ) {
+        if (!captureContours) return
         val c = canvas ?: return
         val p = paint ?: Paint().apply {
             style = Paint.Style.STROKE
@@ -180,5 +210,9 @@ class MultiColorBallProcessor(private val sources: List<ColorBlobSource>) : Visi
                 )
             }
         }
+    }
+
+    companion object {
+        private val EMPTY_PIXELS = DoubleArray(0)
     }
 }

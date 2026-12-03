@@ -62,26 +62,28 @@ class DownCameraGeometry(
         if (focalLengthPx <= 0.0 || cameraHeightCm <= targetHeightCm) return null
         val dx = (pixelX - centerXPx) / focalLengthPx
         val dy = (pixelY - centerYPx) / focalLengthPx
-        val direction = DoubleArray(3) { i -> optical[i] + dx * right[i] + dy * down[i] }
-        if (direction[2] >= -1e-9) return null
-        val rayLength = (targetHeightCm - cameraHeightCm) / direction[2]
+        val directionX = optical[0] + dx * right[0] + dy * down[0]
+        val directionY = optical[1] + dx * right[1] + dy * down[1]
+        val directionZ = optical[2] + dx * right[2] + dy * down[2]
+        if (directionZ >= -1e-9) return null
+        val rayLength = (targetHeightCm - cameraHeightCm) / directionZ
         if (rayLength <= 0.0 || !rayLength.isFinite()) return null
-        val forward = cameraForwardCm + rayLength * direction[0]
-        val left = cameraLeftCm + rayLength * direction[1]
+        val forward = cameraForwardCm + rayLength * directionX
+        val left = cameraLeftCm + rayLength * directionY
         return if (forward.isFinite() && left.isFinite()) RobotGroundPoint(forward, left) else null
     }
 
     fun project(forwardCm: Double, leftCm: Double, targetHeightCm: Double = 0.0): ImagePixel? {
         if (focalLengthPx <= 0.0 || cameraHeightCm <= targetHeightCm) return null
-        val vector = doubleArrayOf(
-            forwardCm - cameraForwardCm,
-            leftCm - cameraLeftCm,
-            targetHeightCm - cameraHeightCm,
-        )
-        val opticalDistance = dot(vector, optical)
+        val vectorX = forwardCm - cameraForwardCm
+        val vectorY = leftCm - cameraLeftCm
+        val vectorZ = targetHeightCm - cameraHeightCm
+        val opticalDistance = vectorX * optical[0] + vectorY * optical[1] + vectorZ * optical[2]
         if (opticalDistance <= 1e-9) return null
-        val x = centerXPx + focalLengthPx * dot(vector, right) / opticalDistance
-        val y = centerYPx + focalLengthPx * dot(vector, down) / opticalDistance
+        val x = centerXPx + focalLengthPx *
+            (vectorX * right[0] + vectorY * right[1] + vectorZ * right[2]) / opticalDistance
+        val y = centerYPx + focalLengthPx *
+            (vectorX * down[0] + vectorY * down[1] + vectorZ * down[2]) / opticalDistance
         return if (x.isFinite() && y.isFinite()) ImagePixel(x, y) else null
     }
 
@@ -92,6 +94,4 @@ class DownCameraGeometry(
             groundPoint(centerXPx, imageHeightPixels - 1.0, targetHeightCm)?.distanceCm,
         ).minOrNull()
     }
-
-    private fun dot(a: DoubleArray, b: DoubleArray): Double = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

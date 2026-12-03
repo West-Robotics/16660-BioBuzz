@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicReference
 import org.firstinspires.ftc.robotcore.external.Telemetry
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.FRONT_CAM_NAME
+import org.firstinspires.ftc.teamcode.MultiColorBallProcessor
 import org.firstinspires.ftc.teamcode.UP_CAM_NAME
 import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
 import org.firstinspires.ftc.teamcode.roadrunner.PoseCorrector
@@ -464,6 +465,7 @@ class VisionSubsystem(
 
     init {
         setAprilTagsEnabled(false)
+        setContourCaptureEnabled(previewInitiallyEnabled)
         if (!previewInitiallyEnabled) {
             upPortal?.stopLiveView()
             frontPortal?.stopLiveView()
@@ -492,11 +494,18 @@ class VisionSubsystem(
         }
     }
 
+    private fun setContourCaptureEnabled(enabled: Boolean) {
+        for (processor in extraUpProcessors + extraFrontProcessors) {
+            (processor as? MultiColorBallProcessor)?.setContourOverlayEnabled(enabled)
+        }
+    }
+
     fun previewEnabled(): Boolean = previewEnabled
 
     fun setPreviewEnabled(enabled: Boolean) {
         if (previewEnabled == enabled) return
         previewEnabled = enabled
+        setContourCaptureEnabled(enabled)
         upProcessor.setDebugOverlayEnabled(enabled)
         frontProcessor.setDebugOverlayEnabled(enabled)
         if (enabled) {

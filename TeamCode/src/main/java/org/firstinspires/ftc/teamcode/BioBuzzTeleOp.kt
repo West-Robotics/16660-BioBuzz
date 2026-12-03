@@ -164,6 +164,11 @@ class BioBuzzTeleOp : LinearOpMode() {
         var lastShadowNanos = 0L
         var lastLogNanos = 0L
         val telemetryGate = RateGate(100_000_000L)
+        val cpuProfiler = ProcfsCpuProfiler(nativeHeapBytes = {
+            android.os.Debug.getNativeHeapAllocatedSize()
+        })
+        val cpuGate = RateGate(1_000_000_000L)
+        var cpuSnapshot: CpuSnapshot? = null
 
         // ---- INIT: pick your alliance before the match starts ----
         // D-pad LEFT = RED, D-pad RIGHT = BLUE. HiveScoring only ever targets
@@ -614,6 +619,20 @@ class BioBuzzTeleOp : LinearOpMode() {
             vision?.periodic()
 
             val now = System.nanoTime()
+            if (cpuGate.tryAcquire(now)) {
+                cpuSnapshot = cpuProfiler.sample()
+                cpuSnapshot?.let { cpu ->
+                    BlackBox.log(
+                        "record" to "cpu",
+                        "processPercent" to cpu.processCpuPercent,
+                        "javaHeapMb" to cpu.javaHeapMb,
+                        "nativeHeapMb" to cpu.nativeHeapMb,
+                        "threads" to cpu.threads.take(8).map {
+                            mapOf("tid" to it.threadId, "name" to it.name, "percent" to it.cpuPercent)
+                        },
+                    )
+                }
+            }
             val telemetryDue = telemetryGate.tryAcquire(now)
             if (telemetryDue) {
                 if (manualOnly) {
@@ -706,6 +725,19 @@ class BioBuzzTeleOp : LinearOpMode() {
                             if (locator.usingDeadWheels) "dead wheels" else "drive motors",
                         ),
                     )
+                }
+                cpuSnapshot?.let { cpu ->
+                    telemetry.addData(
+                        "CPU / heap MB",
+                        "%.0f%% | J %.0f N %s".format(
+                            cpu.processCpuPercent,
+                            cpu.javaHeapMb,
+                            cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                        ),
+                    )
+                    cpu.threads.take(2).forEach { thread ->
+                        telemetry.addData("CPU ${thread.name}", "%.0f%%".format(thread.cpuPercent))
+                    }
                 }
                 vision?.addTelemetry(telemetry)
                 telemetry.update()

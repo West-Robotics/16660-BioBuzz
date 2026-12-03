@@ -603,6 +603,12 @@ class NnTestOpMode : LinearOpMode() {
             previewInitiallyEnabled = true,
         )
 
+        val cpuProfiler = ProcfsCpuProfiler(nativeHeapBytes = {
+            android.os.Debug.getNativeHeapAllocatedSize()
+        })
+        val cpuGate = RateGate(1_000_000_000L)
+        var cpuSnapshot: CpuSnapshot? = null
+
         telemetry.addData("Detector", if (detector.loaded) "model loaded" else "no model file")
         telemetry.addData("Detector mode", NN_DETECTOR_MODE.name)
         telemetry.addData("Shot predictor", if (ShotPredictor.available) "loaded" else "not loaded")
@@ -611,8 +617,40 @@ class NnTestOpMode : LinearOpMode() {
 
         while (opModeIsActive()) {
             vision.periodic()
+            val now = System.nanoTime()
+            if (cpuGate.tryAcquire(now)) {
+                cpuSnapshot = cpuProfiler.sample()
+                cpuSnapshot?.let { cpu ->
+                    BlackBox.log(
+                        "record" to "cpu",
+                        "processPercent" to cpu.processCpuPercent,
+                        "javaHeapMb" to cpu.javaHeapMb,
+                        "nativeHeapMb" to cpu.nativeHeapMb,
+                        "threads" to cpu.threads.take(8).map {
+                            mapOf("tid" to it.threadId, "name" to it.name, "percent" to it.cpuPercent)
+                        },
+                    )
+                }
+            }
+            cpuSnapshot?.let { cpu ->
+                telemetry.addData(
+                    "CPU / heap MB",
+                    "%.0f%% | J %.0f N %s".format(
+                        cpu.processCpuPercent, cpu.javaHeapMb,
+                        cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                    ),
+                )
+                cpu.threads.take(3).forEach { thread ->
+                    telemetry.addData("CPU ${thread.name}", "%.0f%%".format(thread.cpuPercent))
+                }
+            }
             vision.addTelemetry(telemetry)
             telemetry.addData("HSV processing", "%.2f ms".format(ballLocator.processingMs()))
+            val hsvBreakdown = ballLocator.processingBreakdown()
+            telemetry.addData("HSV conversion", "%.2f ms".format(hsvBreakdown.hsvConversionMs))
+            hsvBreakdown.sourceMs.entries.sortedByDescending { it.value }.take(3).forEach { source ->
+                telemetry.addData("HSV ${source.key}", "%.2f ms".format(source.value))
+            }
             telemetry.addData(
                 "NN worker",
                 "%.1f ms | dropped %d".format(detector.inferenceMs(), detector.droppedFrames()),

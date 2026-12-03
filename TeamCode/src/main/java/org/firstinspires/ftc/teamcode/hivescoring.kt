@@ -438,6 +438,8 @@ class BallLocator {
 
     fun processingMs(): Double = colorProcessor.processingMs()
 
+    fun processingBreakdown(): BlobProcessingBreakdown = colorProcessor.processingBreakdown()
+
     fun nearBallBlindDistanceCm(): Double? = groundGeometry.nearBlindDistanceCm(
         GROUND_CAM_HEIGHT,
         targetHeightCm = POLLEN_PHYSICAL_WIDTH_MM / 20.0,
