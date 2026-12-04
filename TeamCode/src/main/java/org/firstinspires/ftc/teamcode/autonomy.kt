@@ -96,11 +96,23 @@ class PhaseClock(
  */
 object ShooterModel {
 
+    private var cachedRpm = DoubleArray(0)
+    private var cachedDistances = DoubleArray(0)
+    private var cachedSamples: List<Pair<Double, Double>> = emptyList()
+
     /** Valid (rpm, distanceCm) samples, sorted by RPM ascending. */
-    private fun samples(): List<Pair<Double, Double>> =
-        SHOOTER_CALIBRATION_RPM.zip(SHOOTER_CALIBRATION_DISTANCE_CM)
-            .filter { it.second > 0.0 }
-            .sortedBy { it.first }
+    private fun samples(): List<Pair<Double, Double>> {
+        if (!SHOOTER_CALIBRATION_RPM.contentEquals(cachedRpm) ||
+            !SHOOTER_CALIBRATION_DISTANCE_CM.contentEquals(cachedDistances)
+        ) {
+            cachedRpm = SHOOTER_CALIBRATION_RPM.copyOf()
+            cachedDistances = SHOOTER_CALIBRATION_DISTANCE_CM.copyOf()
+            cachedSamples = cachedRpm.zip(cachedDistances)
+                .filter { it.second > 0.0 }
+                .sortedBy { it.first }
+        }
+        return cachedSamples
+    }
 
     /** True once at least two real calibration points exist. */
     fun isCalibrated(): Boolean = samples().size >= 2
@@ -149,11 +161,14 @@ object ShooterModel {
      */
     fun rpmForDistance(distanceCm: Double): Double {
         val s = samples()
-        if (s.size < 2) return estimatedRpmForDistance(distanceCm)
+        return if (s.size < 2) estimatedRpmForDistance(distanceCm) else interpolateCalibrated(s, distanceCm)
+    }
 
+    internal fun interpolateCalibrated(s: List<Pair<Double, Double>>, distanceCm: Double): Double {
+        require(s.size >= 2) { "at least two calibration samples are required" }
         var lo = s.first()
         var hi = s.last()
-        for (i in 0 until s.size - 2) {
+        for (i in 0 until s.size - 1) {
             if (distanceCm in s[i].second..s[i + 1].second) {
                 lo = s[i]
                 hi = s[i + 1]
@@ -195,7 +210,7 @@ object ShooterModel {
         if (isCalibrated()) {
             String.format(Locale.US, "calibrated %.0f-%.0fcm", minRangeCm(), maxRangeCm())
         } else {
-            "UNCALIBRATED (fires full speed)"
+            "UNCALIBRATED (physics estimate)"
         }
 }
 
@@ -205,12 +220,16 @@ object ShooterModel {
 
 data class Sighting(
     val label: String,
-    /** Straight-line distance from the robot, cm. */
+    /** Horizontal floor-plane distance from the robot, cm. */
     val distanceCm: Double,
     /** + = target is to the RIGHT of the robot centerline, degrees. */
     val bearingDeg: Double,
     val contourArea: Double,
     val isBall: Boolean,
+    /** Camera capture time; zero means the current fusion time. */
+    val captureTimeNanos: Long = 0L,
+    val positionSigmaCm: Double = WM_MEASUREMENT_SIGMA_CM,
+    val clipped: Boolean = false,
 )
 
 data class TrackedObject(
@@ -223,10 +242,17 @@ data class TrackedObject(
     var velXcmPerSec: Double,
     var velYcmPerSec: Double,
     val isBall: Boolean,
-    /** Latest sighting's contour area (px^2) — the chase-quality gate. */
     var lastAreaPx: Double = 0.0,
+    var positionSigmaCm: Double = WM_MEASUREMENT_SIGMA_CM,
+    var lastPredictNanos: Long = lastSeenNanos,
+    var observationCount: Int = 1,
+    var contested: Boolean = false,
+    var invalidationReason: String? = null,
 ) {
-    /** Game value of this object (POLLEN_VALUE / NECTAR_VALUE; 0 for others). */
+    internal val filter = BallTrackFilter(
+        fieldXcm, fieldYcm, velXcmPerSec, velYcmPerSec, positionSigmaCm,
+    )
+
     val value: Double
         get() = when {
             label.contains("Nectar") -> NECTAR_VALUE
@@ -236,19 +262,25 @@ data class TrackedObject(
 
     fun distanceTo(xCm: Double, yCm: Double): Double = hypot(fieldXcm - xCm, fieldYcm - yCm)
 
-    /** Seconds since the last visual sighting. */
     fun ageSec(nowNanos: Long): Double = (nowNanos - lastSeenNanos) / 1e9
 
-    /**
-     * Distance (cm) and bearing (deg, + = right of the robot centerline) of
-     * this track from the robot — the same convention as live sightings, so
-     * one set of pursuit gains serves visible and remembered targets alike.
-     */
+    fun isChaseable(nowNanos: Long): Boolean =
+        !contested && ageSec(nowNanos) <= DEAD_RECKON_MAX_AGE_SEC &&
+            positionSigmaCm <= CHASE_MAX_SIGMA_CM && lastAreaPx >= CHASE_MIN_CONTOUR_AREA_PX
+
     fun relativeToRobot(robotXcm: Double, robotYcm: Double, headingRad: Double): Pair<Double, Double> {
         val dx = fieldXcm - robotXcm
         val dy = fieldYcm - robotYcm
         val bearing = wrapDeg(Math.toDegrees(headingRad) - Math.toDegrees(atan2(dy, dx)))
         return hypot(dx, dy) to bearing
+    }
+
+    internal fun syncFromFilter() {
+        fieldXcm = filter.xCm
+        fieldYcm = filter.yCm
+        velXcmPerSec = filter.velocityXCmPerSec
+        velYcmPerSec = filter.velocityYCmPerSec
+        positionSigmaCm = filter.positionSigmaCm
     }
 }
 
@@ -257,21 +289,20 @@ private fun wrapDeg(a: Double): Double = ((a + 180.0) % 360.0 + 360.0) % 360.0 -
 
 class WorldModel {
 
-    private val tracks = mutableListOf<TrackedObject>()
-    private var nextId = 1
+    private data class PoseSample(val timeNanos: Long, val xCm: Double, val yCm: Double, val headingRad: Double)
 
-    // Hive memory (from the AprilTag estimator — the most trusted source).
+    private val tracks = mutableListOf<TrackedObject>()
+    private val poseHistory = java.util.ArrayDeque<PoseSample>()
+    private var nextId = 1
+    private var fieldFrameActive: Boolean? = null
+
     private var hiveXcm = 0.0
     private var hiveYcm = 0.0
     private var hiveConfidence = 0.0
     private var hiveSeenNanos = 0L
-    private var lastUpdateNanos = 0L
+    private var lastUpdateNanos: Long? = null
 
-    /**
-     * Fuses the latest robot-relative [sightings] into the world model.
-     * Pass the fused pose in cm ([poseXcm]/[poseYcm], [headingRad] CCW) when
-     * available (autonomous / SelfPlay); pass nulls in pose-less teleop.
-     */
+    /** Fuses floor-plane sightings, rolling motion, capture-time pose and observation uncertainty. */
     fun update(
         sightings: List<Sighting>,
         poseXcm: Double?,
@@ -279,75 +310,216 @@ class WorldModel {
         headingRad: Double,
         nowNanos: Long,
     ) {
-        val dtSec = if (lastUpdateNanos == 0L) 0.0 else (nowNanos - lastUpdateNanos) / 1e9
-        lastUpdateNanos = nowNanos
+        val hasFieldPose = poseXcm != null && poseYcm != null &&
+            poseXcm.isFinite() && poseYcm.isFinite() && headingRad.isFinite()
+        if (fieldFrameActive != null && fieldFrameActive != hasFieldPose) {
+            tracks.clear()
+            poseHistory.clear()
+            hiveConfidence = 0.0
+            hiveSeenNanos = 0L
+        }
+        fieldFrameActive = hasFieldPose
 
-        if (dtSec > 0) {
-            val decay = exp(-dtSec / WM_CONFIDENCE_TAU_SEC)
-            for (t in tracks) t.confidence *= decay
+        val previousUpdate = lastUpdateNanos
+        val dtSec = if (previousUpdate == null) 0.0 else ((nowNanos - previousUpdate) / 1e9).coerceAtLeast(0.0)
+        lastUpdateNanos = nowNanos
+        if (hasFieldPose) recordPose(PoseSample(nowNanos, poseXcm!!, poseYcm!!, headingRad))
+        val currentPose = if (hasFieldPose) PoseSample(nowNanos, poseXcm!!, poseYcm!!, headingRad) else null
+
+        for (track in tracks) {
+            val trackDt = ((nowNanos - track.lastPredictNanos) / 1e9).coerceAtLeast(0.0)
+            if (trackDt > 0.0) {
+                if (hasFieldPose) track.filter.predict(trackDt, rollingBall = track.isBall)
+                track.confidence *= exp(-trackDt / WM_CONFIDENCE_TAU_SEC)
+                track.lastPredictNanos = nowNanos
+                track.syncFromFilter()
+            }
         }
 
         val used = HashSet<Int>()
-        for (s in sightings) {
-            // robot-relative body frame: +forward, +left (bearing + = right)
-            val bRad = Math.toRadians(s.bearingDeg)
-            val fCm = s.distanceCm * cos(bRad)
-            val lCm = -s.distanceCm * sin(bRad)
+        for (sighting in sightings) {
+            if (!sighting.distanceCm.isFinite() || sighting.distanceCm <= 0.0 || !sighting.bearingDeg.isFinite()) continue
+            val captureNanos = if (sighting.captureTimeNanos > 0L) {
+                sighting.captureTimeNanos.coerceAtMost(nowNanos)
+            } else {
+                nowNanos
+            }
+            val lagSec = ((nowNanos - captureNanos) / 1e9).coerceAtLeast(0.0)
+            if (lagSec > 0.5) continue
+            val observationPose = if (currentPose != null) poseAt(captureNanos, currentPose) else null
+            if (currentPose != null && observationPose == null) continue
 
-            // to field frame when we have a pose
-            val xCm = if (poseXcm != null && poseYcm != null)
-                poseXcm + fCm * cos(headingRad) - lCm * sin(headingRad) else fCm
-            val yCm = if (poseXcm != null && poseYcm != null)
-                poseYcm + fCm * sin(headingRad) + lCm * cos(headingRad) else lCm
+            val bearingRad = Math.toRadians(sighting.bearingDeg)
+            val forwardCm = sighting.distanceCm * cos(bearingRad)
+            val leftCm = -sighting.distanceCm * sin(bearingRad)
+            val measuredX: Double
+            val measuredY: Double
+            if (observationPose != null) {
+                measuredX = observationPose.xCm + forwardCm * cos(observationPose.headingRad) -
+                    leftCm * sin(observationPose.headingRad)
+                measuredY = observationPose.yCm + forwardCm * sin(observationPose.headingRad) +
+                    leftCm * cos(observationPose.headingRad)
+            } else {
+                measuredX = forwardCm
+                measuredY = leftCm
+            }
+            val measurementSigma = sighting.positionSigmaCm.coerceIn(1.0, 100.0) + lagSec * 10.0
+            val measurementVariance = measurementSigma * measurementSigma
 
-            // nearest same-label track within the association radius
             var best: TrackedObject? = null
-            var bestD = WM_TRACK_MATCH_CM
-            for (t in tracks) {
-                if (t.label != s.label || t.id in used) continue
-                val d = hypot(t.fieldXcm - xCm, t.fieldYcm - yCm)
-                if (d < bestD) {
-                    best = t; bestD = d
+            var bestDistance = Double.POSITIVE_INFINITY
+            for (track in tracks) {
+                if (track.label != sighting.label || track.id in used) continue
+                val dx = measuredX - track.fieldXcm
+                val dy = measuredY - track.fieldYcm
+                val distance = hypot(dx, dy)
+                val normalizedDistance = sqrt(
+                    dx * dx / (track.filter.xPositionVariance + measurementVariance) +
+                        dy * dy / (track.filter.yPositionVariance + measurementVariance),
+                )
+                val gate = maxOf(
+                    WM_TRACK_MATCH_CM,
+                    WM_GATE_SIGMA * sqrt(track.filter.xPositionVariance + track.filter.yPositionVariance + 2.0 * measurementVariance),
+                )
+                if (normalizedDistance <= WM_GATE_SIGMA && distance <= gate && distance < bestDistance) {
+                    best = track
+                    bestDistance = distance
                 }
             }
 
-            if (best != null) {
-                val trackDt = (nowNanos - best.lastSeenNanos) / 1e9
-                if (trackDt > 0.02 && poseXcm != null) {
-                    best.velXcmPerSec = 0.7 * best.velXcmPerSec + 0.3 * (xCm - best.fieldXcm) / trackDt
-                    best.velYcmPerSec = 0.7 * best.velYcmPerSec + 0.3 * (yCm - best.fieldYcm) / trackDt
+            val track = best
+            if (track != null) {
+                val compensated = if (currentPose != null && lagSec > 0.0) {
+                    if (track.isBall) {
+                        BallPhysics.roll(measuredX, measuredY, track.velXcmPerSec, track.velYcmPerSec, lagSec)
+                    } else {
+                        BallMotionState(
+                            measuredX + track.velXcmPerSec * lagSec,
+                            measuredY + track.velYcmPerSec * lagSec,
+                            track.velXcmPerSec,
+                            track.velYcmPerSec,
+                        )
+                    }
+                } else {
+                    BallMotionState(measuredX, measuredY, track.velXcmPerSec, track.velYcmPerSec)
                 }
-                // EMA-smooth the position so pinhole noise doesn't jerk the
-                // track (the velocity estimate above still uses the raw delta).
-                val a = WM_TRACK_EMA_ALPHA
-                best.fieldXcm += a * (xCm - best.fieldXcm)
-                best.fieldYcm += a * (yCm - best.fieldYcm)
-                best.confidence = (best.confidence * 0.5 + 0.7).coerceAtMost(1.0)
-                best.lastSeenNanos = nowNanos
-                best.lastAreaPx = s.contourArea
-                used.add(best.id)
+                track.filter.update(compensated.xCm, compensated.yCm, measurementSigma)
+                track.syncFromFilter()
+                track.confidence = (track.confidence * 0.35 + 0.85).coerceAtMost(1.0)
+                track.lastSeenNanos = captureNanos
+                track.lastPredictNanos = nowNanos
+                track.lastAreaPx = sighting.contourArea
+                track.observationCount++
+                track.contested = false
+                track.invalidationReason = null
+                used.add(track.id)
             } else {
-                tracks.add(
-                    TrackedObject(
-                        id = nextId++, label = s.label,
-                        fieldXcm = xCm, fieldYcm = yCm,
-                        confidence = 0.6, lastSeenNanos = nowNanos,
-                        velXcmPerSec = 0.0, velYcmPerSec = 0.0,
-                        isBall = s.isBall,
-                        lastAreaPx = s.contourArea,
-                    )
+                val newTrack = TrackedObject(
+                    id = nextId++, label = sighting.label,
+                    fieldXcm = measuredX, fieldYcm = measuredY,
+                    confidence = 0.65, lastSeenNanos = captureNanos,
+                    velXcmPerSec = 0.0, velYcmPerSec = 0.0,
+                    isBall = sighting.isBall,
+                    lastAreaPx = sighting.contourArea,
+                    positionSigmaCm = measurementSigma,
+                    lastPredictNanos = nowNanos,
+                )
+                tracks.add(newTrack)
+                used.add(newTrack.id)
+            }
+        }
+
+        if (currentPose != null) invalidateContestedBalls(used)
+        tracks.removeAll { track ->
+            val maxAge = if (track.isBall) WM_BALL_MAX_AGE_SEC else WM_ROBOT_MAX_AGE_SEC
+            track.ageSec(nowNanos) > maxAge || track.confidence < 0.05
+        }
+        if (hiveSeenNanos != 0L && dtSec > 0) hiveConfidence *= exp(-dtSec / WM_CONFIDENCE_TAU_SEC)
+    }
+
+    private fun recordPose(sample: PoseSample) {
+        if (poseHistory.isNotEmpty() && sample.timeNanos <= poseHistory.last.timeNanos) {
+            if (sample.timeNanos == poseHistory.last.timeNanos) poseHistory.removeLast() else return
+        }
+        poseHistory.addLast(sample)
+        while (poseHistory.size > 240) poseHistory.removeFirst()
+    }
+
+    private fun poseAt(timeNanos: Long, current: PoseSample): PoseSample? {
+        if (timeNanos >= current.timeNanos || poseHistory.isEmpty()) return current
+        val oldest = poseHistory.first
+        if (timeNanos <= oldest.timeNanos) {
+            return if (oldest.timeNanos - timeNanos <= 250_000_000L) oldest else null
+        }
+        var before = oldest
+        for (after in poseHistory) {
+            if (after.timeNanos == timeNanos) return after
+            if (after.timeNanos > timeNanos) {
+                val fraction = (timeNanos - before.timeNanos).toDouble() / (after.timeNanos - before.timeNanos)
+                val headingDelta = Math.toRadians(
+                    wrapDeg(Math.toDegrees(after.headingRad - before.headingRad)),
+                )
+                return PoseSample(
+                    timeNanos,
+                    before.xCm + fraction * (after.xCm - before.xCm),
+                    before.yCm + fraction * (after.yCm - before.yCm),
+                    before.headingRad + fraction * headingDelta,
                 )
             }
+            before = after
         }
+        return current
+    }
 
-        // forget stale / faded tracks
-        tracks.removeAll { t ->
-            val ageSec = (nowNanos - t.lastSeenNanos) / 1e9
-            val maxAge = if (t.isBall) WM_BALL_MAX_AGE_SEC else WM_ROBOT_MAX_AGE_SEC
-            ageSec > maxAge || t.confidence < 0.05
+    private fun invalidateContestedBalls(usedSightings: Set<Int>) {
+        val activeOpponents = tracks.filter { !it.isBall && it.label != "Flower" && it.confidence > 0.1 }
+        if (activeOpponents.isEmpty()) return
+        for (ball in tracks) {
+            if (!ball.isBall || ball.id in usedSightings || ball.contested) continue
+            for (opponent in activeOpponents) {
+                val travelX = opponent.velXcmPerSec * WM_CONTEST_LOOKAHEAD_SEC
+                val travelY = opponent.velYcmPerSec * WM_CONTEST_LOOKAHEAD_SEC
+                val distance = pointToSegmentDistance(
+                    ball.fieldXcm, ball.fieldYcm,
+                    opponent.fieldXcm - travelX, opponent.fieldYcm - travelY,
+                    opponent.fieldXcm + travelX, opponent.fieldYcm + travelY,
+                )
+                if (distance <= WM_OPPONENT_CONTACT_RADIUS_CM) {
+                    invalidateTrack(ball, "opponent ${opponent.id} crossing")
+                    break
+                }
+            }
         }
+    }
 
-        if (hiveSeenNanos != 0L && dtSec > 0) hiveConfidence *= exp(-dtSec / WM_CONFIDENCE_TAU_SEC)
+    private fun pointToSegmentDistance(
+        px: Double, py: Double,
+        ax: Double, ay: Double,
+        bx: Double, by: Double,
+    ): Double {
+        val dx = bx - ax
+        val dy = by - ay
+        val lengthSquared = dx * dx + dy * dy
+        val fraction = if (lengthSquared < 1e-9) 0.0 else {
+            (((px - ax) * dx + (py - ay) * dy) / lengthSquared).coerceIn(0.0, 1.0)
+        }
+        return hypot(px - (ax + fraction * dx), py - (ay + fraction * dy))
+    }
+
+    private fun invalidateTrack(track: TrackedObject, reason: String) {
+        if (track.contested) {
+            track.invalidationReason = reason
+            return
+        }
+        track.filter.inflatePosition(WM_CONTEST_POSITION_SIGMA_CM)
+        track.contested = true
+        track.invalidationReason = reason
+        track.confidence *= 0.35
+        track.syncFromFilter()
+    }
+
+    fun invalidateBall(id: Int, reason: String) {
+        tracks.firstOrNull { it.id == id && it.isBall }?.let { invalidateTrack(it, reason) }
     }
 
     /** Fuses the AprilTag hive measurement (already the best-range estimate). */
@@ -364,25 +536,23 @@ class WorldModel {
         hiveSeenNanos = nowNanos
     }
 
-    /** Remembered balls, best-confidence first. */
+    /** All remembered balls, including stale tracks that must not be pursued. */
     fun balls(): List<TrackedObject> = tracks.filter { it.isBall }.sortedByDescending { it.confidence }
 
-    /** Lookup by track id (for target commitment in the COLLECT phase). */
+    fun chaseableBalls(nowNanos: Long = lastUpdateNanos ?: 0L): List<TrackedObject> =
+        balls().filter { it.isChaseable(nowNanos) }
+
     fun trackById(id: Int): TrackedObject? = tracks.firstOrNull { it.id == id }
 
-    /** Forgets a ball (confirmed picked up) so it is never re-chased. */
     fun removeBall(id: Int) {
         tracks.removeAll { it.id == id && it.isBall }
     }
 
-    /** Remembered flowers. */
     fun flowers(): List<TrackedObject> = tracks.filter { !it.isBall && it.label == "Flower" }
 
-    /** Remembered opponent robots, freshest first. */
     fun opponents(): List<TrackedObject> =
         tracks.filter { !it.isBall && it.label != "Flower" }.sortedByDescending { it.confidence }
 
-    /** Best remembered hive position (field cm), or null when never seen. */
     fun hive(): Pair<Double, Double>? =
         if (hiveConfidence > 0.1) hiveXcm to hiveYcm else null
 
@@ -390,26 +560,33 @@ class WorldModel {
 
     fun clear() {
         tracks.clear()
+        poseHistory.clear()
+        fieldFrameActive = null
         hiveConfidence = 0.0
         hiveSeenNanos = 0L
-        lastUpdateNanos = 0L
+        lastUpdateNanos = null
     }
 
-    /** Compact live view for the Driver Station. */
-    fun summary(): String =
-        "balls:%d flowers:%d opp:%d hive:%s".format(
-            balls().size, flowers().size, opponents().size,
+    fun summary(): String {
+        val now = lastUpdateNanos ?: 0L
+        val allBalls = balls()
+        val modeled = allBalls.count { it.ageSec(now) > WM_VISIBLE_FRESH_SEC }
+        val contested = allBalls.count { it.contested }
+        return "balls:%d (%d model, %d contested) flowers:%d opp:%d hive:%s".format(
+            allBalls.size, modeled, contested, flowers().size, opponents().size,
             if (hive() != null) "yes(%.0f%%)".format(hiveConfidence * 100) else "no",
         )
+    }
 
-    /**
-     * Serializable snapshot of the whole model — the Black-Box recorder (the
-     * superhuman branch) logs this ~10 Hz; core master never calls it.
-     */
     fun logPayload(): Map<String, Any?> = mapOf(
         "balls" to balls().map {
-            mapOf("id" to it.id, "x" to it.fieldXcm, "y" to it.fieldYcm,
-                  "lbl" to it.label, "conf" to it.confidence)
+            mapOf(
+                "id" to it.id, "x" to it.fieldXcm, "y" to it.fieldYcm,
+                "vx" to it.velXcmPerSec, "vy" to it.velYcmPerSec,
+                "lbl" to it.label, "conf" to it.confidence,
+                "sigmaCm" to it.positionSigmaCm, "contested" to it.contested,
+                "invalidatedBy" to it.invalidationReason, "observations" to it.observationCount,
+            )
         },
         "opp" to opponents().map {
             mapOf("id" to it.id, "x" to it.fieldXcm, "y" to it.fieldYcm,
@@ -423,30 +600,17 @@ class WorldModel {
         "hiveConf" to hiveConfidence,
     )
 
-    /**
-     * Chase utility of a ball track (same shape as the old BallLocator
-     * utility, confidence-weighted; live sightings beat stale ones).
-     */
     fun chaseUtilityOf(track: TrackedObject, robotXcm: Double, robotYcm: Double, nowNanos: Long): Double {
         val distCm = track.distanceTo(robotXcm, robotYcm)
         val visibility = if (track.ageSec(nowNanos) <= WM_VISIBLE_FRESH_SEC) 1.0 else 0.75
-        return track.value * track.confidence * PRIORITY_VALUE_WEIGHT *
+        val certainty = 1.0 / (1.0 + track.positionSigmaCm / 50.0)
+        return track.value * track.confidence * PRIORITY_VALUE_WEIGHT * certainty *
             visibility / (1.0 + (distCm / 100.0) * PRIORITY_DISTANCE_WEIGHT)
     }
 
-    /**
-     * Capacity-aware chase pick for the COLLECT phase (the core target
-     * selector; the superhuman branch's StrategicPlanner overrides this
-     * with lookahead + opponent discounting):
-     *  - fresh-enough sighting of a solid-enough blob only,
-     *  - exactly one slot left -> highest-value ball outright when
-     *    LAST_SLOT_PREFER_HIGHEST_VALUE is set, else highest utility.
-     */
     fun bestBallToChase(robotXcm: Double, robotYcm: Double, remainingSlots: Int, nowNanos: Long): TrackedObject? {
         if (remainingSlots <= 0) return null
-        val candidates = balls().filter {
-            it.ageSec(nowNanos) <= DEAD_RECKON_MAX_AGE_SEC && it.lastAreaPx >= CHASE_MIN_CONTOUR_AREA_PX
-        }
+        val candidates = chaseableBalls(nowNanos)
         if (candidates.isEmpty()) return null
         return if (remainingSlots == 1 && LAST_SLOT_PREFER_HIGHEST_VALUE) {
             candidates.maxWithOrNull(
@@ -550,7 +714,7 @@ class StrategicPlanner {
         var bestDensity = 0.0
         var bestTime = 0.0
         var bestEffValue = 0.0
-        for (b in world.balls()) {
+        for (b in world.chaseableBalls()) {
             val dist = b.distanceTo(robotXcm, robotYcm)
             val t = dist / ROBOT_SPEED_CM_PER_SEC + PLANNER_COLLECT_HANDLE_SEC
             var v = b.value * b.confidence

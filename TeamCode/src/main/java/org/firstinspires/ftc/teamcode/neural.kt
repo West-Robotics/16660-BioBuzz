@@ -20,6 +20,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import com.qualcomm.robotcore.hardware.HardwareMap
 import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibration
+import org.firstinspires.ftc.teamcode.vision.DownCameraGeometry
+import org.firstinspires.ftc.teamcode.vision.VisionConfig
 import org.firstinspires.ftc.vision.VisionProcessor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,9 +35,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
-import kotlin.math.atan2
 import kotlin.math.exp
-import kotlin.math.max
 import kotlin.math.tanh
 
 
@@ -231,13 +231,18 @@ object NeuralReferee {
     @Volatile
     private var latestNanos = 0L
 
+    @Volatile
+    private var inferenceMs = 0.0
+
     /** Called by the DetectorProcessor after each inference (throttled inside). */
-    fun publish(dets: List<Detection>, captureNanos: Long) {
+    fun publish(dets: List<Detection>, captureNanos: Long, inferenceMs: Double? = null) {
         latestList = dets
         latestNanos = captureNanos
+        if (inferenceMs != null) this.inferenceMs = inferenceMs
         BlackBox.log(
             "record" to "nn_det",
             "count" to dets.size,
+            "inferenceMs" to inferenceMs,
             "det" to dets.map {
                 mapOf("cls" to it.label, "conf" to it.confidence,
                       "x" to it.x, "y" to it.y, "w" to it.w, "h" to it.h)
@@ -246,6 +251,8 @@ object NeuralReferee {
     }
 
     fun latest(): List<Detection> = latestList
+
+    fun inferenceMs(): Double = inferenceMs
 
     /** True when the detector has spoken recently enough to referee. */
     fun fresh(): Boolean =
@@ -283,7 +290,7 @@ object NeuralReferee {
         val additions = latestList
             .filter { d -> d.labelId in NN_LABELS.indices && d.label != "?" }
             .filter { d -> targets.none { t -> sameLabel(d, t) && insideBox(t.screenX, t.screenY, d) } }
-            .map { d -> d.toBallTarget() }
+            .mapNotNull { d -> d.toBallTarget() }
 
         // Ghost statistic: detector-only additions / total NN detections.
         ghostEma += a * (additions.size.toDouble() / latestList.size.coerceAtLeast(1) - ghostEma)
@@ -350,21 +357,40 @@ object NeuralReferee {
             py > d.y - ty && py < d.y + d.h + ty
     }
 
-    /** Same pinhole math as BallLocator, for detector-added PRIMARY targets. */
-    private fun Detection.toBallTarget(): BallTarget {
-        val pixelWidth = max(w, h).coerceAtLeast(2.0)
+    private val groundGeometry = VisionConfig.FRONT_CAMERA.let { camera ->
+        DownCameraGeometry(
+            focalLengthPx = camera.intrinsics.focalLengthPx,
+            centerXPx = camera.intrinsics.centerX,
+            centerYPx = camera.intrinsics.centerY,
+            cameraHeightCm = camera.extrinsics.positionZcm,
+            cameraForwardCm = camera.extrinsics.positionXcm,
+            cameraLeftCm = camera.extrinsics.positionYcm,
+            tiltFromVerticalDeg = GROUND_CAM_TILT_FROM_VERTICAL_DEG,
+            yawDeg = camera.extrinsics.yawDeg,
+            rollDeg = camera.extrinsics.rollDeg,
+        )
+    }
+
+    private fun Detection.toBallTarget(): BallTarget? {
         val widthMm = when (label) {
             "Pollen" -> POLLEN_PHYSICAL_WIDTH_MM
             "Flower" -> FLOWER_PHYSICAL_WIDTH_MM
             else -> NECTAR_PHYSICAL_WIDTH_MM
         }
+        val targetHeightCm = if (label == "Flower") 0.0 else widthMm / 20.0
+        val point = groundGeometry.groundPoint(centerX, centerY, targetHeightCm) ?: return null
+        val clipped = x <= 1.0 || y <= 1.0 || x + w >= GROUND_CAM_WIDTH - 1.0 || y + h >= GROUND_CAM_HEIGHT - 1.0
         return BallTarget(
             label = label,
-            distanceCm = C270_FOCAL_LENGTH_PIXELS * widthMm / pixelWidth / 10.0,
-            bearingDeg = Math.toDegrees(atan2(centerX - GROUND_CAM_WIDTH / 2.0, C270_FOCAL_LENGTH_PIXELS)),
+            distanceCm = point.distanceCm,
+            bearingDeg = point.bearingDeg,
             screenX = centerX,
             screenY = centerY,
             contourArea = w * h,
+            captureTimeNanos = latestNanos,
+            positionSigmaCm = (if (clipped) WM_CLIPPED_MEASUREMENT_SIGMA_CM else WM_MEASUREMENT_SIGMA_CM) +
+                point.distanceCm * WM_RANGE_SIGMA_FRACTION,
+            clipped = clipped,
         )
     }
 }
@@ -373,10 +399,10 @@ object NeuralReferee {
 /**
  * ============ BALL DETECTOR — tiny YOLO via TFLite, fully on-robot ============
  *
- * Neural net #2 (A of the staged plan). Attaches to the FRONT camera portal
- * alongside the HSV processors and runs a float-I/O TFLite detector at
- * NN_DETECT_HZ (default 3 — the hub CPU also runs the rest of vision, so
- * keep this LOW). Detections are published to [NeuralReferee], which the
+ * Neural net #2 (A of the staged plan). The camera thread only resizes and
+ * queues frames; a bounded low-priority worker runs the same float-I/O model at
+ * NN_DETECT_HZ (default 3) without stalling the portal. Detections go to
+ * [NeuralReferee], which the
  * BallLocator consults per the authority ladder (OFF / ADVISORY / REFEREE /
  * PRIMARY — see globals.kt).
  *
@@ -384,14 +410,47 @@ object NeuralReferee {
  * tools/train_detector.py; copy ball_detector.tflite to the app's external
  * storage (the same place blackbox/ lives) over USB.
  */
-class DetectorProcessor(context: Context) : VisionProcessor {
+class DetectorProcessor(context: Context) : VisionProcessor, AutoCloseable {
 
+    @Volatile
     private var interpreter: Interpreter? = null
     private var inputSize = 320
     private var inputBuf: ByteBuffer? = null
+    private var inputFloatBuffer: java.nio.FloatBuffer? = null
+    private var floatPixels = FloatArray(0)
     private var outputShape: IntArray = IntArray(0)
-    private var lastNanos = 0L
+    private var output: Array<Array<FloatArray>>? = null
+    private val resized = Mat()
+    private val rateGate = RateGate((1e9 / NN_DETECT_HZ).toLong())
     private var paint: Paint? = null
+    private var textPaint: Paint? = null
+
+    private data class PendingFrame(
+        val bytes: ByteArray,
+        val captureNanos: Long,
+        val frameWidth: Double,
+        val frameHeight: Double,
+    )
+
+    private val queueLock = Object()
+    private val bufferPool = java.util.ArrayDeque<ByteArray>()
+    private var pending: PendingFrame? = null
+    private var worker: Thread? = null
+
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var resourcesReleased = false
+
+    @Volatile
+    private var frameResourcesReleased = false
+
+    @Volatile
+    private var inferenceMsEma = 0.0
+
+    @Volatile
+    private var droppedFrames = 0
 
     init {
         if (NN_DETECTOR_MODE != NnMode.OFF) {
@@ -400,16 +459,24 @@ class DetectorProcessor(context: Context) : VisionProcessor {
                 if (!f.exists()) {
                     BlackBox.event("nn_status", "component" to "detector", "status" to "no model file")
                 } else {
-                    val channel = FileInputStream(f).channel
-                    val model: MappedByteBuffer =
-                        channel.map(FileChannel.MapMode.READ_ONLY, 0, f.length())
-                    interpreter = Interpreter(model, Interpreter.Options().apply { numThreads = 2 })
+                    FileInputStream(f).channel.use { channel ->
+                        val model: MappedByteBuffer =
+                            channel.map(FileChannel.MapMode.READ_ONLY, 0, f.length())
+                        interpreter = Interpreter(model, Interpreter.Options().apply { numThreads = 1 })
+                    }
                     val inShape = interpreter!!.getInputTensor(0).shape() // [1, S, S, 3]
                     inputSize = inShape[1]
                     inputBuf =
                         ByteBuffer.allocateDirect(inputSize * inputSize * 3 * 4)
                             .order(ByteOrder.nativeOrder())
+                    inputFloatBuffer = inputBuf!!.asFloatBuffer()
+                    floatPixels = FloatArray(inputSize * inputSize * 3)
+                    repeat(2) { bufferPool.addLast(ByteArray(inputSize * inputSize * 4)) }
                     outputShape = interpreter!!.getOutputTensor(0).shape()
+                    require(outputShape.size == 3) { "Expected [1][channels][detections] detector output" }
+                    output = Array(outputShape[0]) {
+                        Array(outputShape[1]) { FloatArray(outputShape[2]) }
+                    }
                     BlackBox.event(
                         "nn_status", "component" to "detector",
                         "status" to "loaded", "inputSize" to inputSize,
@@ -427,57 +494,109 @@ class DetectorProcessor(context: Context) : VisionProcessor {
 
     val loaded: Boolean get() = interpreter != null
 
-    override fun init(width: Int, height: Int, calibration: CameraCalibration?) {}
-
-    override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
-        val itp = interpreter ?: return null
-        val f = frame ?: return null
-        if (captureTimeNanos - lastNanos < (1e9 / NN_DETECT_HZ).toLong()) return null
-        lastNanos = captureTimeNanos
-
-        var resized: Mat? = null
-        var rgb: Mat? = null
-        return try {
-            // 0. VisionProcessor frames are 4-channel RGBA (the SDK's own
-            //    processors use COLOR_RGBA2GRAY/RGBA2RGB). Drop alpha FIRST —
-            //    reading 3 bytes/pixel straight from an RGBA Mat yields
-            //    misaligned garbage after the first pixel.
-            val rgbMat = Mat()
-            Imgproc.cvtColor(f, rgbMat, Imgproc.COLOR_RGBA2RGB)
-            // 1. resize to the model's square input (aspect stretched back later)
-            val resizedMat = Mat()
-            Imgproc.resize(rgbMat, resizedMat, Size(inputSize.toDouble(), inputSize.toDouble()))
-            resized = resizedMat
-            rgb = rgbMat
-            // 2. pixels -> float32 NHWC buffer in [0,1], RGB order like training
-            val bytes = ByteArray(inputSize * inputSize * 3)
-            resizedMat.get(0, 0, bytes)
-            val buf = inputBuf!!
-            buf.rewind()
-            var i = 0
-            while (i < bytes.size) {
-                buf.putFloat((bytes[i].toInt() and 0xFF) / 255f)       // R
-                buf.putFloat((bytes[i + 1].toInt() and 0xFF) / 255f)   // G
-                buf.putFloat((bytes[i + 2].toInt() and 0xFF) / 255f)   // B
-                i += 3
+    override fun init(width: Int, height: Int, calibration: CameraCalibration?) {
+        if (worker == null && interpreter != null) {
+            worker = Thread({ inferenceLoop() }, "BallDetector-TFLite").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+                start()
             }
-            // 3. allocate output by the model's real shape and run
-            val out = Array(outputShape[0]) {
-                Array(outputShape[1]) { FloatArray(outputShape[2]) }
-            }
-            itp.run(buf, out)
-            // 4. decode + NMS + publish (boxes scaled back to full-frame coords)
-            NeuralReferee.publish(decode(out, f.cols().toDouble(), f.rows().toDouble()), captureTimeNanos)
-            null
-        } catch (_: Exception) {
-            null // inference must never stall the vision pipeline
-        } finally {
-            // OpenCV Mats are native heap — always release or the 3 Hz
-            // inference slowly leaks megabytes over a match.
-            rgb?.release()
-            resized?.release()
         }
     }
+
+    override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
+        val f = frame ?: return null
+        if (closed || interpreter == null || !rateGate.isDue(captureTimeNanos)) return null
+        val bytes = synchronized(queueLock) {
+            if (pending != null || bufferPool.isEmpty()) {
+                droppedFrames++
+                return null
+            }
+            bufferPool.removeFirst()
+        }
+        return try {
+            Imgproc.resize(f, resized, Size(inputSize.toDouble(), inputSize.toDouble()))
+            resized.get(0, 0, bytes)
+            synchronized(queueLock) {
+                if (closed) {
+                    bufferPool.addLast(bytes)
+                } else {
+                    pending = PendingFrame(bytes, captureTimeNanos, f.cols().toDouble(), f.rows().toDouble())
+                    rateGate.markAccepted(captureTimeNanos)
+                    queueLock.notifyAll()
+                }
+            }
+            null
+        } catch (_: Exception) {
+            synchronized(queueLock) { bufferPool.addLast(bytes) }
+            null
+        }
+    }
+
+    private fun inferenceLoop() {
+        try {
+            while (true) {
+            val job = synchronized(queueLock) {
+                while (pending == null && !closed) queueLock.wait()
+                if (closed) return@synchronized null
+                pending.also { pending = null }
+            } ?: break
+            try {
+                val itp = interpreter ?: break
+                var byteIndex = 0
+                var floatIndex = 0
+                while (byteIndex < job.bytes.size) {
+                    floatPixels[floatIndex] = (job.bytes[byteIndex].toInt() and 0xFF) / 255f
+                    floatPixels[floatIndex + 1] = (job.bytes[byteIndex + 1].toInt() and 0xFF) / 255f
+                    floatPixels[floatIndex + 2] = (job.bytes[byteIndex + 2].toInt() and 0xFF) / 255f
+                    byteIndex += 4
+                    floatIndex += 3
+                }
+                inputFloatBuffer?.rewind()
+                inputFloatBuffer?.put(floatPixels)
+                inputBuf?.rewind()
+                val startedNanos = System.nanoTime()
+                itp.run(inputBuf!!, output!!)
+                val elapsedMs = (System.nanoTime() - startedNanos) / 1e6
+                inferenceMsEma = if (inferenceMsEma == 0.0) elapsedMs else 0.9 * inferenceMsEma + 0.1 * elapsedMs
+                if (!closed) {
+                    NeuralReferee.publish(
+                        decode(output!!, job.frameWidth, job.frameHeight),
+                        job.captureNanos,
+                        elapsedMs,
+                    )
+                }
+            } catch (_: Exception) {
+            } finally {
+                synchronized(queueLock) { bufferPool.addLast(job.bytes) }
+            }
+            }
+        } finally {
+            releaseResources()
+        }
+    }
+
+    private fun releaseResources() {
+        synchronized(queueLock) {
+            if (resourcesReleased) return
+            resourcesReleased = true
+            bufferPool.clear()
+        }
+        interpreter?.close()
+        interpreter = null
+    }
+
+    private fun releaseFrameResources() {
+        synchronized(queueLock) {
+            if (frameResourcesReleased) return
+            frameResourcesReleased = true
+        }
+        resized.release()
+    }
+
+    fun inferenceMs(): Double = inferenceMsEma
+
+    fun droppedFrames(): Int = droppedFrames
 
     /**
      * Decodes ultralytics-style TFLite output [1][4+nc][N] (cx, cy, w, h in
@@ -531,6 +650,26 @@ class DetectorProcessor(context: Context) : VisionProcessor {
         }
     }
 
+    override fun close() {
+        val thread = synchronized(queueLock) {
+            closed = true
+            pending = null
+            queueLock.notifyAll()
+            worker
+        }
+        releaseFrameResources()
+        if (thread == null) {
+            releaseResources()
+            return
+        }
+        thread.join(4000)
+        if (thread.isAlive) {
+            BlackBox.event("nn_status", "component" to "detector", "status" to "worker still finishing; cleanup deferred")
+            return
+        }
+        worker = null
+    }
+
     override fun onDrawFrame(
         canvas: Canvas?,
         onscreenWidth: Int,
@@ -547,11 +686,11 @@ class DetectorProcessor(context: Context) : VisionProcessor {
             strokeWidth = 3f
         }.also { paint = it }
         if (!NeuralReferee.fresh()) return
-        val text = Paint().apply {
+        val text = textPaint ?: Paint().apply {
             textSize = 22f
             color = Color.rgb(0, 200, 255)
             style = Paint.Style.FILL
-        }
+        }.also { textPaint = it }
         for (d in NeuralReferee.latest()) {
             stroke.color = Color.rgb(0, 200, 255)
             c.drawRect(

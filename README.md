@@ -159,7 +159,7 @@ Print this page. Follow it top to bottom.
 4. **Shooter test.** Run **Flywheel Direction Test**, hold **X**. Both wheels
    spin and counter-rotate.
 5. **Vision test** (only if the robot will run autonomous): run
-   **Vision Test OpMode** and confirm the ball blobs appear.
+   **Neural Net Test** and confirm the expected HSV targets appear.
 6. **Autonomous test** (only if running auto): run **Simple 50cm Out-Back**.
    It must drive forward 50 cm and return.
 
@@ -200,6 +200,7 @@ Everything else is a test or diagnostic.
 | **LB** | Ball assist | Strafes toward the nearest ball |
 | **RB** | Aim assist | Turns toward the hive and auto-feeds |
 | **Y** | Drive scheme | Switches between normal and raw-stick driving |
+| **D-pad ↑** | Camera preview | Resume/pause full preview; pause for maximum FPS |
 | **D-pad ←/→** | (during INIT) | Red / Blue alliance |
 
 ---
@@ -859,7 +860,8 @@ the wheels spin fast.
 | X | BOTH spin — and they **counter-rotate** |
 | Y | Everything stops |
 
-Telemetry shows commanded RPM and measured RPM for each side.
+Telemetry shows commanded RPM, measured RPM, and current for each side. If stall
+protection trips, both motors stop; clear the mechanism, then press **Back** to reset.
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
@@ -979,6 +981,27 @@ ball passes through. Constants:
 If shots are not registering, lower `SHOT_DIP_THRESHOLD_RPM`. If false shots
 are registering, raise it.
 
+## 8.7 Flywheel stall protection
+
+Each flywheel watches its encoder RPM and motor current. After the spin-up grace
+period, a wheel reading no more than 150 RPM while drawing stall current for
+750 ms stops **both** motors. Ordinary ball-load dips reset the timer. A missing
+current reading falls back to RPM-only detection; a missing motor is never
+treated as stalled.
+
+| Constant | Default | Purpose |
+|----------|---------|---------|
+| `FLYWHEEL_SPINUP_SEC` | 2.0 s | Grace after a new RPM target |
+| `FLYWHEEL_STALL_MAX_RPM` | 150 | Maximum speed considered stalled |
+| `FLYWHEEL_STALL_CURRENT_A` | 3.5 A | Loaded-current threshold; validate on the real robot |
+| `FLYWHEEL_STALL_SUSTAIN_MS` | 750 ms | Required continuous stall duration |
+
+A stall is latched: priming, firing, or `stop()` does not clear it. Remove the
+obstruction, then press **Back** in TeleOp, SelfPlay, Flywheel Direction Test,
+or Flywheel Calibration. Autonomous aborts firing instead of resetting itself.
+Use the current telemetry and Black Box fields to check the threshold against
+normal spin-up and shooting loads before competition.
+
 ---
 
 # Chapter 9: Vision
@@ -1000,17 +1023,23 @@ them; it just cannot aim or find balls.
 
 | Camera | Config name | Mount | Looks at |
 |--------|-------------|-------|----------|
-| UP | `Webcam High` | Angled up | AprilTags on the hive |
-| FRONT | `Webcam Ground` | Forward/down | Balls and flowers on the floor |
+| UP | `Webcam High` | Upright/normal, facing forward | AprilTags on the hive and forward structures |
+| FRONT | `Webcam Ground` | Upside down, tilted 25° from vertical toward the front | Balls and flowers on the floor |
 
 If only one camera is present, the code runs with that one. If both are
 missing, the vision stack is not built at all and the teleop says
 `MANUAL ONLY`.
 
-## 9.3 Calibrating the cameras (only if aiming does not work)
+## 9.3 Calibrating the cameras (required for world-model accuracy)
 
-The camera focal length is a **measurement**, and the code has a placeholder
-(`C270_FOCAL_LENGTH_PIXELS = 543`) until you do it.
+Logitech specifies **720p/30 fps and a 55° diagonal FOV** for the C270. It does
+not publish exact horizontal intrinsics. The code derives the nominal 640×480
+focal length (about **768.39 px**) from that diagonal specification and scales
+it by image width for the other camera. This assumes the specification refers
+to the full 4:3 sensor; cropping, lens variation, and focus can change the real
+value. The specification is a good default, not a centimeter-accuracy guarantee.
+
+To check the actual focal length:
 
 1. Print an AprilTag that is **NOT** a BioBuzz hive tag (IDs 30–45 are hive
    tags; use ID 1 from the 36h11 family).
@@ -1023,37 +1052,53 @@ The camera focal length is a **measurement**, and the code has a placeholder
    - Hold **A** → averages 30 frames and shows a stable focal length
 6. Write the value into `vision/VisionConfig.kt`:
    ```kotlin
-   val UP_CAMERA = CameraIntrinsics(
-       focalLengthPx = YOUR_MEASURED_VALUE,
-       centerX = 400, centerY = 224,   // half of 800x448
-       distortion = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)
-   )
-   val FRONT_CAMERA = CameraIntrinsics(
-       focalLengthPx = YOUR_MEASURED_VALUE,
-       centerX = 320, centerY = 240,   // half of 640x480
-       distortion = doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)
-   )
+   // UP_CAMERA.intrinsics
+   focalLengthPx = C270_FOCAL_LENGTH_PIXELS * 800.0 / 640.0,
+
+   // FRONT_CAMERA.intrinsics
+   focalLengthPx = C270_FOCAL_LENGTH_PIXELS,
    ```
 
 Sanity checks on the calibration screen: "dist with cfg" should match your tape
-measure, and the horizontal FOV should land around 55–60° for a C270.
+measure. The nominal horizontal FOV at 640×480 is about 45.2° from the official
+55° diagonal specification; the measured value can differ with the camera crop.
+
+### Floor projection and the near blind boundary
+
+The down camera does **not** use apparent ball width as its range. It projects
+the detected pixel ray onto the floor using the camera mount. Measure these on
+the physical robot:
+
+1. Lens height above the floor and lens forward/left offset from robot center.
+   Write them to `FRONT_CAMERA.extrinsics.positionXcm/Ycm/Zcm`.
+2. Optical-axis tilt **from vertical**, not from horizontal. The down mount is
+   25° and physically upside down, so `FRONT_CAMERA.extrinsics.rollDeg = 180`.
+   Verify tilt with an angle gauge and set `GROUND_CAM_TILT_FROM_VERTICAL_DEG`.
+   The high camera is upright and forward-facing: pitch and roll are zero.
+3. Run **Camera Calibration (C270)**. Put tape marks or marked sticks at known
+   robot-center distances (for example 30, 60, and 100 cm), then place a real
+   ball on each mark. The `FLOOR` rows show modeled distance, bearing, and
+   uncertainty. Repeat with balls left and right of center.
+4. If every range has the same scale error, recheck focal length. A constant
+   offset indicates mount position/height error; error that changes strongly
+   with range indicates tilt error. The displayed **near blind edge** is the
+   modeled last visible centerline distance at the nearer horizontal image edge
+   (bottom for an upright camera, top for the upside-down down camera).
+
+Do not enable blind-pickup guidance in a match until these measured targets
+agree at several distances. Edge-clipped detections deliberately receive high
+uncertainty and cannot be treated as precise terminal measurements.
 
 ## 9.4 Tuning the ball colors
 
-Run **Vision Test OpMode** (Test group):
+Run the desktop calibrator with a game piece under the camera in competition lighting:
 
-```
-Bumpers (LB/RB)     → Cycle target: Pollen, Nectar Blue, Nectar Red, Nectar Red Wrap, Flower, Robot
-D-pad ↑/↓           → Select H/S/V Min/Max
-D-pad ←/→           → Adjust value (-1)
-X + D-pad ←/→       → Adjust value (-10 / +10)
-A                   → Toggle the calibration overlay
+```bash
+python3 tools/hsv_calibrator.py --camera 0
 ```
 
-1. Put a game piece under the FRONT camera in competition lighting.
-2. Adjust until the overlay box hugs the piece tightly with no noise.
-3. Press **A** to confirm the overlay matches the piece.
-4. Copy the values from telemetry into the `globals.kt` HSV constants.
+Adjust until the overlay box hugs the piece tightly with no noise, then copy the
+paste-ready values into the `globals.kt` HSV constants.
 
 ### Current HSV defaults
 
@@ -1066,8 +1111,6 @@ FLOWER_GREEN_HSV_RANGE    = intArrayOf(45, 80, 50, 255, 50, 255)
 ROBOT_DARK_HSV_RANGE      = intArrayOf(0, 180, 0, 120, 0, 90)
 ```
 
-There is also a desktop tool: `tools/hsv_calibrator.py` (GUI with sliders;
-prints a paste-ready `ColorRange(...)` block).
 
 ## 9.5 Validating vision before autonomous
 
@@ -1115,6 +1158,104 @@ FTC Dashboard → Config → `VisionTuning`:
 | `GUIDANCE_TIMEOUT_MS` | 4000 | Max guidance time |
 | `GUIDANCE_CONFIDENCE_FLOOR` | 0.45 | Refuse to move below this confidence |
 
+## 9.7 Camera performance and the 20 FPS target
+
+Match vision keeps full camera resolution, HSV bounds/contours, AprilTag detail,
+neural model accuracy, and JPEG quality. Performance comes from eliminating
+duplicate work and CPU contention:
+
+- Both camera portals explicitly use **MJPEG transport**. EasyOpenCV otherwise
+  defaults to uncompressed **YUY2** and can warn that the camera is limited to
+  20 FPS even though its MJPEG mode supports more. Resolution and detector
+  settings are unchanged; this removes a USB-bandwidth bottleneck, not vision detail.
+- Camera previews are paused by default in match OpModes. In **BioBuzz TeleOp**,
+  **D-pad Up** resumes/pauses the complete preview, including feature overlays,
+  exact blob contours, and tag outlines. Diagnostic OpModes keep previews enabled.
+- Optical flow, RANSAC, and landmark mapping are off until visual guidance or
+  pose correction actually requests them. Guidance restores the previous state
+  when it finishes. **Visual Localization Test** still runs the complete pipeline.
+- AprilTag detection uses one native thread and runs only during hive
+  alignment/scoring, not throughout collection. Detection detail is unchanged.
+- The FRONT camera uses one HSV conversion for all colors. Contour mode, area
+  thresholds, and `minAreaRect` geometry are unchanged; native contours are
+  explicitly released after each immutable snapshot.
+- TFLite uses a bounded worker with two reusable buffers and one inference
+  thread. The camera never waits for inference; model input and decoding are
+  unchanged. If inference cannot keep up, excess frames drop instead of stalling
+  the camera, just as the old blocking path effectively dropped them.
+- State-log writes and JPEG encoding use low-priority background writers.
+  World-model logs are actually limited to `BLACKBOX_STATE_LOG_HZ`; JPEG capture
+  remains at the configured rate and quality on both cameras.
+- TeleOp keeps every telemetry field but formats/transmits it at 10 Hz instead
+  of rebuilding the dashboard every motor-control iteration.
+
+### Control Hub CPU profiling
+
+**BioBuzz TeleOp** and **Neural Net Test** sample Linux procfs once per second,
+showing total Robot Controller CPU, the hottest named threads, and Java/native
+heap use. The same data is written to Black Box `cpu` records. Percentages are
+multi-core, so over 100% is valid. **Neural Net Test** also breaks HSV time into
+conversion and the three most expensive color/robot contour passes.
+
+Collect at least 30 seconds during normal driving, then capture and shooting
+assists. Use those records to choose the next optimization. Do not remove
+OpenCV or TFLite merely because they are libraries: their hot operations are
+native and already optimized. Custom code is justified where it removes actual
+duplicate work, as with the shared HSV processor, not where it reimplements the
+same native algorithms with extra JNI overhead.
+
+**UP CAM fps** and **FRONT CAM fps** in telemetry report the complete portal
+rate, not a localization-only rate. **Neural Net Test** also reports HSV
+processing milliseconds, neural-worker inference time, and dropped worker frames.
+Run it on the Control Hub and verify **both cameras stay at or above 20 FPS**
+with preview off, then check **BioBuzz TeleOp** during capture and shooting
+assists. Desktop JVM tests cannot measure USB camera throughput or Control Hub
+CPU contention, so a desktop build alone is not proof of the hardware FPS target.
+
+## 9.8 Predictive ball world model
+
+`WorldModel` keeps field-relative ball, flower, and opponent tracks after they
+leave the image. Each ball has position, velocity, observation count, and a
+position uncertainty (`sigmaCm`), all included in Black Box records.
+
+- Fresh HSV and neural detections correct the track; capture timestamps use the
+  matching recent robot pose so camera latency does not shift the field point.
+- Hidden balls use an exact rolling-deceleration rollout. Position uncertainty
+  grows during occlusion and shrinks when a compatible fresh sighting arrives.
+- A predicted opponent sweep through a hidden ball marks it **contested**. The
+  planner will not chase it until fresh vision revalidates it.
+- Ordinary pursuit stops after `DEAD_RECKON_MAX_AGE_SEC` (3 s), when contour
+  quality is insufficient, or when uncertainty exceeds `CHASE_MAX_SIGMA_CM`.
+- Within `TERMINAL_HANDOFF_CM`, a lost target enters a slower blind approach.
+  It is limited to `TERMINAL_BLIND_TIMEOUT_MS` (1.4 s) and the stricter
+  `TERMINAL_MAX_SIGMA_CM`. Contested, expired, or over-uncertain targets stop
+  drive motion rather than being chased indefinitely.
+- Pickup is confirmed by intake current or a bounded contact dwell. Blind mode
+  never assumes that disappearing from the camera alone means pickup succeeded.
+- Without a usable robot pose, TeleOp does not invent field motion: capture
+  assist uses live detections only.
+
+### Automatic rolling-deceleration calibration
+
+Rolling resistance is not a C270 specification and cannot be computed exactly
+from ball geometry alone: it depends on the ball, carpet/field tiles, dust, and
+contact. The robot can measure it for you using the relation
+`v² = v0² - 2*a*distance`:
+
+1. Keep the robot completely still and run **Camera Calibration (C270)**.
+2. Press **B**, then roll ONE ball straight through the down camera's view for
+   at least 30 cm without hitting the intake, walls, or another robot.
+3. Press **B** again before the ball stops or leaves view. The fit uses every
+   tracked segment; no timer, phone, or manual acceleration calculation is needed.
+4. Read `ROLLING FIT`: deceleration, R² fit quality, path length, and samples.
+   Reject collisions or curved paths and repeat. A good fit has R² near 1.
+5. Repeat in the opposite direction. `ROLLING MEDIAN` combines the valid runs;
+   copy that value into `BALL_ROLLING_DECELERATION_CM_PER_SEC2`. **Y** clears runs.
+
+The default 55 cm/s² is only a starting estimate. This is rolling/contact
+estimation, not a full rigid-body simulation; unexpected collisions are
+represented by growing uncertainty and invalidation.
+
 ---
 
 # Chapter 10: Autonomous
@@ -1141,7 +1282,7 @@ COLLECT → (FLOWER) → POLISH → ALIGN → FIRE → PARK
 
 | Phase | What it does | Timeout |
 |-------|--------------|---------|
-| COLLECT | Intake on, chase the nearest visible ball, confirm the pickup | 9 s |
+| COLLECT | Intake on, pursue fresh or acceptably certain predicted balls, use a bounded slow blind approach, confirm pickup | 9 s |
 | FLOWER | Optionally pull a ball from a flower | 6 s |
 | POLISH | One vision-guidance nudge to clean up pose drift (first cycle only) | — |
 | ALIGN | Turn and drive until the hive is in the shooting window | 8 s |
@@ -1205,8 +1346,9 @@ behaviour of the robot from your laptop:
 | **B** | Intake out |
 | **X** | Fire one ball (uses the loader) |
 | **RT** (hold) | Spin the flywheel to the right speed and fire |
-| **LB** (hold) | Ball capture assist — strafe toward the nearest ball |
+| **LB** (hold) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
 | **RB** (hold) | Shoot align assist — turn toward the hive and auto-feed |
+| **D-pad ↑** | Resume/pause full camera preview; pause for maximum FPS |
 | **D-pad ←/→** (during INIT) | Select RED / BLUE alliance |
 
 ## 11.2 The three drive modes
@@ -1246,7 +1388,7 @@ With no cameras the assists are simply absent — the robot still drives.
 | Robot creeps when the sticks are centred | Pose hold is on and the pose is drifting | Toggle pose hold off (**R**-stick button) |
 | Robot drifts sideways when driving | Mecanum slip, or a binding wheel | Chapter 12.2 |
 | Assists do nothing | Cameras missing or not seeing anything | Chapter 9 |
-| Robot cuts power suddenly | Tilt guard tripped (robot tilted) | Chapter 12.10 |
+| Robot cuts power suddenly | Tilt guard tripped (only if `TILT_GUARD_ENABLED = true`) | Chapter 12.10 |
 | Robot shakes / oscillates | Too much pose hold, or bad odometry | Turn pose hold off; check odometry (6.3) |
 
 ## 11.6 Teleop tuning constants
@@ -1397,12 +1539,13 @@ adb logcat -d -t 400 | grep -iE "FATAL EXCEPTION|AndroidRuntime"
 
 **Symptom:** drive power drops to zero unexpectedly.
 
-**Cause:** the tilt guard. If the robot is tilted more than `TILT_GUARD_DEG`
-(28°), the code cuts drive power — this prevents the robot from driving off
-the field.
+**Cause:** if `TILT_GUARD_ENABLED = true`, tilting more than `TILT_GUARD_DEG`
+(28°) cuts drive power. The automatic cutoff is **disabled by default** because
+it false-tripped too often; tilt-angle telemetry remains available.
 
-**Fix:** put the robot flat. If it happens on flat ground, the IMU orientation
-is wrong (Chapter 5.6).
+**Fix:** put the robot flat. If you re-enable the cutoff and it trips on flat
+ground, validate the IMU orientation first (Chapter 5.6). Re-enable only after
+repeated level-ground and controlled-tilt tests behave correctly.
 
 ## 12.11 "The battery is low / the robot is slow"
 
@@ -1445,18 +1588,14 @@ Every OpMode on the Driver Station, what it is for, and when to use it.
 
 | OpMode | What it does | Use it when |
 |--------|--------------|-------------|
-| **PRE-FLIGHT CHECK** | Checks every subsystem, prints PASS/WARN/FAIL | **Before every match.** Start here |
+| **PRE-FLIGHT CHECK** | Checks every subsystem, verifies manual encoder movement, holds PASS/WARN/FAIL on screen | **Before every match.** Start here |
 | **Wheel Direction Test** | Spins one drive wheel at a time | The robot drives the wrong way (6.2) |
 | **Flywheel Direction Test** | Spins one flywheel at a time | The ball shoots backward or sideways (8.2) |
 | **Drive Direction Check** | Drives 50 cm, shows the pose | The robot's position estimate is wrong (6.3) |
-| **Drivetrain Setup & Verify** | Shows all derived constants; spin test, 50 cm crawl, live encoders | You want to see every derived number |
 | **Flywheel Calibration** | Steps the flywheel through RPMs and fires one ball per step | You are measuring the shooter curve (8.4) |
-| **Vision Test OpMode** | Live HSV tuning for every game piece color | The robot cannot see balls (9.4) |
 | **Visual Localization Test** | 6 vision checks (stationary, rotation, translation, ...) | Before enabling autonomous vision (9.5) |
 | **Camera Calibration (C270)** | Measures the camera focal length | Distances or aiming are wrong (9.3) |
-| **Drive Only (hub + motors)** | Drives with ONLY the hub and drive motors | Isolating a drive problem from everything else |
 | **Neural Net Test** | Shows the neural detector and P(hit) table | Diagnostic only — classical CV is what the robot uses |
-| **Experiment (test bench)** | Runs a scripted bench sequence | Writing your own bench test |
 
 ### The two competition OpModes
 
@@ -1517,6 +1656,13 @@ code runs.
 │   ├── motors.kt                      # Drivetrain, Intake, FlyWheel, Loader, ShotDetector
 │   ├── hardware.kt                    # HardwareProbe, IntakeJamGuard, TiltGuard
 │   ├── autonomy.kt                    # PhaseClock, ShooterModel, WorldModel (pure Kotlin)
+│   ├── BallPhysics.kt                 # Exact rolling-deceleration rollout
+│   ├── MultiColorBallProcessor.kt     # Shared HSV conversion + immutable contour snapshots
+│   ├── CpuProfiler.kt                 # Procfs process/thread CPU and heap profiling
+│   ├── RateGate.kt                    # Capture-time work acceptance rate limiting
+│   ├── BallTrackFilter.kt             # Position/velocity covariance filtering
+│   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine
+│   ├── RollingDecelerationCalibrator.kt # Automatic v²-vs-distance floor calibration
 │   ├── hivescoring.kt                 # HiveScoring, BallLocator, TagInfoOverlay
 │   ├── cameras.kt                     # Legacy VisionSystem
 │   ├── ControlFrame.kt                # 20 ms motor-poll frame limiter
@@ -1533,8 +1679,8 @@ code runs.
 │   ├── roadrunner/MecanumDrive.kt     # RR 1.0 drive + localizers + safe IMU
 │   ├── roadrunner/Localizer.kt
 │   ├── roadrunner/Drawing.kt
-│   └── vision/                        # VisionConfig, tracking, fusion
-└── TeamCode/src/test/                 # 50 JVM unit tests (no Android needed)
+│   └── vision/                        # Camera geometry, localization tracking, fusion
+└── TeamCode/src/test/                 # JVM regression tests (no Android needed)
 ```
 
 ## 13.2 Design principles
@@ -1779,17 +1925,27 @@ INTAKE_JAM_CURRENT_A = 3.5
 INTAKE_JAM_SUSTAIN_MS = 300.0
 INTAKE_COUGH_MS = 450.0
 INTAKE_MAX_COUGHS_PER_JAM = 3
-TILT_GUARD_DEG = 28.0
+TILT_GUARD_ENABLED = false  // automatic cutoff disabled; tilt telemetry remains
+TILT_GUARD_DEG = 28.0       // threshold only if the cutoff is re-enabled
 ```
 
 ## 14.10 World model (`globals.kt`)
 
 ```kotlin
 WM_TRACK_MATCH_CM = 40.0
-WM_TRACK_EMA_ALPHA = 0.4
 WM_VISIBLE_FRESH_SEC = 0.3
 DEAD_RECKON_MAX_AGE_SEC = 3.0
 CHASE_MIN_CONTOUR_AREA_PX = 350.0
+CHASE_MAX_SIGMA_CM = 35.0
+WM_MEASUREMENT_SIGMA_CM = 5.0
+WM_CLIPPED_MEASUREMENT_SIGMA_CM = 20.0
+BALL_ROLLING_DECELERATION_CM_PER_SEC2 = 55.0  // MEASURE
+WM_OPPONENT_CONTACT_RADIUS_CM = 45.0
+WM_CONTEST_LOOKAHEAD_SEC = 1.2
+TERMINAL_HANDOFF_CM = 55.0
+TERMINAL_BLIND_TIMEOUT_MS = 1400.0
+TERMINAL_MAX_SIGMA_CM = 22.0
+TERMINAL_BLIND_MAX_POWER = 0.18
 WM_CONFIDENCE_TAU_SEC = 10.0
 WM_BALL_MAX_AGE_SEC = 45.0
 WM_ROBOT_MAX_AGE_SEC = 6.0
@@ -1810,11 +1966,14 @@ TELEOP_HOLD_MAX_POWER = 0.25
 ## 14.12 Vision (`vision/VisionConfig.kt`)
 
 ```kotlin
-C270_FOCAL_LENGTH_PIXELS = 543.0   // MEASURE THIS
+C270_DIAGONAL_FOV_DEGREES = 55.0  // official Logitech specification
+C270_FOCAL_LENGTH_PIXELS = 768.39 // nominal at 640x480; derived by CameraOptics
+C270_HORIZONTAL_FOV_DEGREES = 45.22 // nominal 4:3 value; derived by CameraOptics
 CAMERA_WIDTH_PIXELS = 800
 CAMERA_HEIGHT_PIXELS = 448
 GROUND_CAM_WIDTH = 640
 GROUND_CAM_HEIGHT = 480
+GROUND_CAM_TILT_FROM_VERTICAL_DEG = 25.0  // MEASURE
 POLLEN_PHYSICAL_WIDTH_MM = 71.12
 NECTAR_PHYSICAL_WIDTH_MM = 91.44
 APRILTAG_PHYSICAL_WIDTH_MM = 82.55
@@ -1832,8 +1991,9 @@ ROBOT_PHYSICAL_WIDTH_MM = 450.0
 | Verify odometry | Drive Direction Check | `driveconfig.kt` |
 | Verify flywheel direction | Flywheel Direction Test | `globals.kt` |
 | Prove the robot is ready | **PRE-FLIGHT CHECK** | — |
-| Tune HSV ranges | Vision Test OpMode | `globals.kt` |
-| Calibrate camera focal length | Camera Calibration (C270) | `vision/VisionConfig.kt` |
+| Tune HSV ranges | `tools/hsv_calibrator.py` | `globals.kt` |
+| Calibrate camera focal length + floor projection | Camera Calibration (C270) | `vision/VisionConfig.kt`, `globals.kt` |
+| Measure rolling deceleration automatically | Camera Calibration (C270), B to start/stop | `globals.kt` |
 | Calibrate the shooter | Flywheel Calibration | `globals.kt` |
 | Tune RR drive | (FTC Dashboard) | `roadrunner/MecanumDrive.kt` |
 | Simplest autonomous check | Simple 50cm Out-Back | — |

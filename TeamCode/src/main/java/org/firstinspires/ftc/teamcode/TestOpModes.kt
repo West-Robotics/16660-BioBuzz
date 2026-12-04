@@ -1,177 +1,27 @@
 package org.firstinspires.ftc.teamcode
 
 import android.util.Size
-import com.qualcomm.robotcore.hardware.Gamepad
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp
-import com.qualcomm.robotcore.hardware.DcMotorEx
 import dev.nextftc.hardware.actuators.NextMotor
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.vision.CameraId
 import org.firstinspires.ftc.teamcode.vision.VisionConfig
+import org.firstinspires.ftc.teamcode.vision.VisionShutdown
 import org.firstinspires.ftc.teamcode.vision.VisionSubsystem
 import org.firstinspires.ftc.teamcode.vision.VisionTuning
 import org.firstinspires.ftc.vision.VisionPortal
+import org.firstinspires.ftc.vision.VisionProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor
 import org.firstinspires.ftc.vision.apriltag.AprilTagSingleDetection
 import org.opencv.core.Point
-import org.opencv.core.Scalar
 import java.util.Locale
 import kotlin.math.atan
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.sqrt
 
-/**
- * ============ TEST / DEBUG OPMODES (all in one place) ============
- *
- *  - VisionTestOpMode        — live HSV tuning GUI for ball/flower colors
- *  - VisualLocalizationTest  — feature-tracking/localization field tests 1-6
- *  - CameraCalibrationOpMode — C270 focal-length calibration GUI
- *
- * All register as group "Test" on the Driver Station. Debug overlay
- * processors (MetadataOverlay, CalibrationProcessor, CalibrationOverlay)
- * live in debug.kt.
- */
-@TeleOp(name = "Vision Test OpMode", group = "Test")
-class VisionTestOpMode : LinearOpMode() {
-
-    private enum class Target { POLLEN, NECTAR_BLUE, NECTAR_RED, NECTAR_RED_WRAP, FLOWER }
-    private var currentTarget = Target.POLLEN
-    
-    private var hMin = 0.0
-    private var hMax = 180.0
-    private var sMin = 100.0
-    private var sMax = 255.0
-    private var vMin = 100.0
-    private var vMax = 255.0
-
-    private var selectedParam = 0 // 0: Hmin, 1: Hmax, 2: Smin, 3: Smax, 4: Vmin, 5: Vmax
-    private var calibrationEnabled = false
-    private var prevA = false // edge-detect the A toggle (hold = one toggle, not a machine gun)
-
-    override fun runOpMode() {
-        val visionSystem = VisionSystem(hardwareMap)
-
-        telemetry.addData("Status", "Initialized")
-        telemetry.addLine("A: Toggle Calibration Mode")
-        telemetry.addLine("DPAD Up/Down: Select Parameter")
-        telemetry.addLine("DPAD Left/Right: Tweak Value (X for 10x)")
-        telemetry.addLine("Bumpers: Switch Target Piece")
-        telemetry.update()
-
-        // Sync initial values
-        loadTargetDefaults(currentTarget)
-
-        waitForStart()
-
-        while (opModeIsActive()) {
-            // Target Selection
-            if (gamepad1.left_bumper) {
-                val values = Target.entries
-                currentTarget = values[(currentTarget.ordinal - 1 + values.size) % values.size]
-                loadTargetDefaults(currentTarget)
-                sleep(200)
-            } else if (gamepad1.right_bumper) {
-                val values = Target.entries
-                currentTarget = values[(currentTarget.ordinal + 1) % values.size]
-                loadTargetDefaults(currentTarget)
-                sleep(200)
-            }
-
-            // Parameter Selection
-            if (gamepad1.dpad_up) {
-                selectedParam = (selectedParam - 1 + 6) % 6
-                sleep(200)
-            } else if (gamepad1.dpad_down) {
-                selectedParam = (selectedParam + 1) % 6
-                sleep(200)
-            }
-
-            // Tweak Value
-            val delta = if (gamepad1.x) 10.0 else 1.0
-            if (gamepad1.dpad_left) {
-                updateParam(-delta)
-            } else if (gamepad1.dpad_right) {
-                updateParam(delta)
-            }
-
-            // Calibration Mode Toggle (edge-detected: holding A flips once)
-            if (gamepad1.a && !prevA) {
-                calibrationEnabled = !calibrationEnabled
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.calibrationProcessor, calibrationEnabled)
-
-                // Disable production locators when calibrating
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.pollenLocator, !calibrationEnabled)
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.nectarBlueLocator, !calibrationEnabled)
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.nectarRedLocator, !calibrationEnabled)
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.nectarRedWrapLocator, !calibrationEnabled)
-                visionSystem.groundPortal.setProcessorEnabled(visionSystem.flowerLocator, !calibrationEnabled)
-            }
-            prevA = gamepad1.a
-
-            // Update Calibration Processor
-            if (calibrationEnabled) {
-                visionSystem.calibrationProcessor.min = Scalar(hMin, sMin, vMin)
-                visionSystem.calibrationProcessor.max = Scalar(hMax, sMax, vMax)
-            }
-
-            val detections = visionSystem.getAllDetections()
-            
-            telemetry.addData("Mode", if (calibrationEnabled) "CALIBRATION (CYAN BOXES)" else "DETECTION")
-            telemetry.addData("Targeting", currentTarget.name)
-            telemetry.addLine("--- Tweak Values ---")
-            telemetry.addLine("${if (selectedParam == 0) "> " else "  "}H Min: ${hMin.toInt()}")
-            telemetry.addLine("${if (selectedParam == 1) "> " else "  "}H Max: ${hMax.toInt()}")
-            telemetry.addLine("${if (selectedParam == 2) "> " else "  "}S Min: ${sMin.toInt()}")
-            telemetry.addLine("${if (selectedParam == 3) "> " else "  "}S Max: ${sMax.toInt()}")
-            telemetry.addLine("${if (selectedParam == 4) "> " else "  "}V Min: ${vMin.toInt()}")
-            telemetry.addLine("${if (selectedParam == 5) "> " else "  "}V Max: ${vMax.toInt()}")
-            telemetry.addLine("-----------------------------")
-
-            for (detection in detections) {
-                telemetry.addLine("Item: ${detection.label}")
-                telemetry.addLine(String.format(Locale.US, "  Distance: %.1f mm", detection.distanceMm))
-                telemetry.addLine(String.format(Locale.US, "  Angle: %.1f deg", detection.angleDegrees))
-            }
-
-            telemetry.update()
-            sleep(50)
-        }
-
-        visionSystem.close()
-    }
-
-    private fun loadTargetDefaults(target: Target) {
-        // Since ColorRange.min/max are protected, we use the known defaults from globals.kt
-        when(target) {
-            Target.POLLEN -> {
-                hMin = 14.0; hMax = 35.0; sMin = 100.0; sMax = 255.0; vMin = 100.0; vMax = 255.0
-            }
-            Target.NECTAR_BLUE -> {
-                hMin = 100.0; hMax = 140.0; sMin = 100.0; sMax = 255.0; vMin = 100.0; vMax = 255.0
-            }
-            Target.NECTAR_RED -> {
-                hMin = 0.0; hMax = 12.0; sMin = 100.0; sMax = 255.0; vMin = 100.0; vMax = 255.0
-            }
-            Target.NECTAR_RED_WRAP -> {
-                hMin = 168.0; hMax = 180.0; sMin = 100.0; sMax = 255.0; vMin = 100.0; vMax = 255.0
-            }
-            Target.FLOWER -> {
-                hMin = 45.0; hMax = 80.0; sMin = 50.0; sMax = 255.0; vMin = 50.0; vMax = 255.0
-            }
-        }
-    }
-
-    private fun updateParam(delta: Double) {
-        when(selectedParam) {
-            0 -> hMin = (hMin + delta).coerceIn(0.0, 180.0)
-            1 -> hMax = (hMax + delta).coerceIn(0.0, 180.0)
-            2 -> sMin = (sMin + delta).coerceIn(0.0, 255.0)
-            3 -> sMax = (sMax + delta).coerceIn(0.0, 255.0)
-            4 -> vMin = (vMin + delta).coerceIn(0.0, 255.0)
-            5 -> vMax = (vMax + delta).coerceIn(0.0, 255.0)
-        }
-    }
-}
+/** Vision localization, camera/flywheel calibration, and neural validation OpModes. */
 
 /**
  * ============ VISION-ONLY TEST (does NOT command the drivetrain) ============
@@ -201,7 +51,14 @@ class VisionTestOpMode : LinearOpMode() {
 class VisualLocalizationTest : LinearOpMode() {
 
     override fun runOpMode() {
-        val vision = VisionSubsystem(hardwareMap)
+        BlackBox.start(hardwareMap.appContext, "vision_test")
+        val vision = VisionSubsystem(
+            hardwareMap,
+            extraUpProcessors = listOf(FrameGrabProcessor("UP")),
+            extraFrontProcessors = listOf(FrameGrabProcessor("FRONT")),
+            localizationInitiallyEnabled = true,
+            previewInitiallyEnabled = true,
+        )
 
         telemetry.addLine("Vision test initialized. Watch the camera previews:")
         telemetry.addLine("GREEN = static inlier, RED = outlier/moving,")
@@ -222,6 +79,7 @@ class VisualLocalizationTest : LinearOpMode() {
         }
 
         vision.close()
+        BlackBox.stop()
     }
 }
 
@@ -253,7 +111,7 @@ class VisualLocalizationTest : LinearOpMode() {
  *     (and C270_FOCAL_LENGTH_PIXELS in globals.kt if you calibrate at 640x480)
  *  8. Sanity checks built into telemetry:
  *     - "dist with configured focal" should read ~ your tape-measure distance
- *     - horizontal FOV should land around 55-60 deg for a C270
+ *     - nominal horizontal FOV is ~45.2 deg at 640x480 from Logitech's 55 deg diagonal spec
  */
 @TeleOp(name = "Camera Calibration (C270)", group = "Test")
 class CameraCalibrationOpMode : LinearOpMode() {
@@ -262,7 +120,10 @@ class CameraCalibrationOpMode : LinearOpMode() {
     private var tagWidthMm = APRILTAG_PHYSICAL_WIDTH_MM
     private var holding = false
     private val held = mutableListOf<Double>()
+    private val rollingCalibrator = RollingDecelerationCalibrator()
     private var prevA = false
+    private var prevB = false
+    private var prevY = false
 
     /** One single-tag measurement (all pixel values at the camera's stream resolution). */
     private data class TagMeasure(
@@ -284,11 +145,15 @@ class CameraCalibrationOpMode : LinearOpMode() {
         val frontTag = tagProcessor()
         val upOverlay = CalibrationOverlay()
         val frontOverlay = CalibrationOverlay()
+        val floorTargets = BallLocator()
 
         // Stacked live previews for both cameras on the Driver Station.
         val viewIds = VisionPortal.makeMultiPortalView(2, VisionPortal.MultiPortalLayout.VERTICAL)
         val upPortal = portal(upCam, VisionTuning.UP_CAM_WIDTH, VisionTuning.UP_CAM_HEIGHT, viewIds[0], upTag, upOverlay)
-        val frontPortal = portal(frontCam, VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT, viewIds[1], frontTag, frontOverlay)
+        val frontPortal = portal(
+            frontCam, VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT,
+            viewIds[1], frontTag, frontOverlay, floorTargets.processors,
+        )
 
         telemetry.addLine("C270 calibration: show ONE printed (non-hive) AprilTag")
         telemetry.addLine("squarely at one camera; enter distance & tag size.")
@@ -296,6 +161,10 @@ class CameraCalibrationOpMode : LinearOpMode() {
         telemetry.addData("Default tag width", "%.1f mm (3.25in BioBuzz tag)", tagWidthMm)
         telemetry.addLine("DPAD UP/DOWN: distance | DPAD L/R: tag width | X: 10x")
         telemetry.addLine("A: hold/release averaging")
+        telemetry.addLine("Floor check: put a ball on tape marks at measured robot-center distances.")
+        telemetry.addLine("Verify 30/60/100cm; adjust mount height/offset/tilt if all ranges disagree.")
+        telemetry.addLine("B: start/stop rolling fit — robot STILL, roll ONE ball straight through view.")
+        telemetry.addLine("Y: clear rolling-fit runs. No timer or acceleration measurement is needed.")
         telemetry.update()
 
         waitForStart()
@@ -323,12 +192,66 @@ class CameraCalibrationOpMode : LinearOpMode() {
             telemetry.addLine("----------------------------------------")
             showCamera("FRONT / ground cam", front, VisionTuning.FRONT_CAM_WIDTH, frontCfg.focalLengthPx, "VisionConfig.kt: FRONT_CAMERA.focalLengthPx")
             telemetry.addLine("----------------------------------------")
+            telemetry.addData(
+                "FLOOR MODEL",
+                "tilt %.0fdeg from vertical | near blind edge %s cm".format(
+                    GROUND_CAM_TILT_FROM_VERTICAL_DEG,
+                    floorTargets.nearBallBlindDistanceCm()?.let { "%.1f".format(it) } ?: "n/a",
+                ),
+            )
+            val visibleFloorTargets = floorTargets.visibleTargets()
+            rollingCalibrator.update(
+                visibleFloorTargets.filter { it.label != "Flower" }.map { target ->
+                    val bearing = Math.toRadians(target.bearingDeg)
+                    RollingBallObservation(
+                        label = target.label,
+                        forwardCm = target.distanceCm * cos(bearing),
+                        leftCm = -target.distanceCm * sin(bearing),
+                        captureTimeNanos = target.captureTimeNanos,
+                    )
+                },
+                System.nanoTime(),
+            )
+            if (visibleFloorTargets.isEmpty()) {
+                telemetry.addLine("No floor target; place a colored ball on a measured tape mark.")
+            }
+            visibleFloorTargets.take(3).forEach { target ->
+                telemetry.addData(
+                    "FLOOR ${target.label}",
+                    "%.1fcm %+.1fdeg | sigma %.1fcm%s".format(
+                        target.distanceCm, target.bearingDeg, target.positionSigmaCm,
+                        if (target.clipped) " | CLIPPED" else "",
+                    ),
+                )
+            }
+            val rollingResult = rollingCalibrator.lastResult
+            telemetry.addData(
+                "ROLLING FIT",
+                when {
+                    rollingCalibrator.capturing -> "recording ${rollingCalibrator.sampleCount} samples — B to finish"
+                    rollingResult != null -> "a %.1f cm/s² | R² %.3f | %.0fcm | %d samples".format(
+                        rollingResult.decelerationCmPerSec2, rollingResult.fitR2,
+                        rollingResult.distanceCm, rollingResult.sampleCount,
+                    )
+                    else -> rollingCalibrator.status
+                },
+            )
+            rollingCalibrator.medianDeceleration()?.let {
+                telemetry.addData(
+                    "ROLLING MEDIAN",
+                    "%.1f cm/s² across %d runs -> BALL_ROLLING_DECELERATION_CM_PER_SEC2".format(
+                        it, rollingCalibrator.validRunCount,
+                    ),
+                )
+            }
+            telemetry.addLine("----------------------------------------")
             showHeld()
             telemetry.update()
         }
 
-        upPortal.close()
-        frontPortal.close()
+        VisionShutdown.close(listOf(upPortal, frontPortal)) {
+            floorTargets.processors.forEach { runCatching { (it as? AutoCloseable)?.close() } }
+        }
     }
 
     // ---------------- helpers ----------------
@@ -346,11 +269,13 @@ class CameraCalibrationOpMode : LinearOpMode() {
         viewId: Int,
         processor: AprilTagProcessor,
         overlay: CalibrationOverlay,
+        extraProcessors: List<VisionProcessor> = emptyList(),
     ): VisionPortal = VisionPortal.Builder()
         .setCamera(cam)
         .setCameraResolution(Size(width, height))
+        .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
         .setLiveViewContainerId(viewId)
-        .addProcessors(processor, overlay)
+        .addProcessors(processor, overlay, *extraProcessors.toTypedArray())
         .build()
 
     private fun handleControls() {
@@ -375,6 +300,14 @@ class CameraCalibrationOpMode : LinearOpMode() {
             if (holding) held.clear()
         }
         prevA = a
+        val b = gamepad1.b
+        if (b && !prevB) {
+            if (rollingCalibrator.capturing) rollingCalibrator.stop() else rollingCalibrator.start()
+        }
+        prevB = b
+        val y = gamepad1.y
+        if (y && !prevY) rollingCalibrator.clearRuns()
+        prevY = y
     }
 
     /** Largest single tag in view, with the implied focal length. Clusters are ignored. */
@@ -498,6 +431,7 @@ class FlywheelCalibration : LinearOpMode() {
     private var lastA = false
     private var lastB = false
     private var lastX = false
+    private var lastStallReset = false
 
     private fun commandedRpm(): Double =
         (rpmSteps[stepIdx] + fineRpm).coerceIn(0.0, FLYWHEEL_MOTOR_MAX_RPM)
@@ -532,6 +466,9 @@ class FlywheelCalibration : LinearOpMode() {
 
         while (opModeIsActive()) {
             NextMotor.motorEventLoop.poll()
+            flywheel.update()
+            if (gamepad1.back && !lastStallReset) flywheel.resetStall()
+            lastStallReset = gamepad1.back
             if (gamepad1.dpad_up && !lastDpadUp && stepIdx < rpmSteps.size - 1) {
                 stepIdx++; fineRpm = 0.0
             }
@@ -555,6 +492,7 @@ class FlywheelCalibration : LinearOpMode() {
                 loader.stroke()
                 while (opModeIsActive() && loader.busy) {
                     NextMotor.motorEventLoop.poll()
+                    flywheel.update()
                     telemetry.addData("LOADER", "stroking...")
                     telemetry.update()
                 }
@@ -562,6 +500,7 @@ class FlywheelCalibration : LinearOpMode() {
                 detector.arm()
                 while (opModeIsActive() && detector.update() == ShotDetector.State.ARMED) {
                     NextMotor.motorEventLoop.poll()
+                    flywheel.update()
                     telemetry.addData(
                         "SHOT WATCH",
                         "%.0f RPM (need a %.0f RPM dip)".format(
@@ -579,6 +518,13 @@ class FlywheelCalibration : LinearOpMode() {
                 )
             }
 
+            if (flywheel.stalled) {
+                telemetry.addLine("!! ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
+            }
+            telemetry.addData(
+                "Current L/R (A)",
+                "%.1f / %.1f".format(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
+            )
             telemetry.addData("Commanded", String.format(Locale.US, "%.0f RPM", rpm))
             telemetry.addData(
                 "Measured L/R",
@@ -610,99 +556,6 @@ class FlywheelCalibration : LinearOpMode() {
     }
 }
 
-// ============================================================================
-// ============ Drive Only — hub + motors bring-up (was DriveOnlyOpMode.kt) ============
-// ============================================================================
-
-
-/**
- * ============ DRIVE ONLY — the minimal bring-up OpMode ============
- *
- * Runs on NOTHING but the Robot Controller (hub) + the 4 drive motors:
- * no cameras, no IMU, no servos, no Road Runner, no vision — nothing that
- * needs extra configured hardware. This is the first thing to run when the
- * robot is freshly wired, and the fastest loop to verify motor wiring,
- * direction and encoder sign.
- *
- * Controls:
- *   LEFT STICK drive / RIGHT STICK turn   (mecanum, same math as teleop)
- *   LEFT BUMPER (hold)   slow mode (30% power)
- *   dpad UP/DOWN         nudge forward/back a few cm (encoder position moves)
- *
- * Telemetry shows live wheel positions + velocities so you can confirm each
- * motor spins the right way and its encoder counts up.
- */
-@TeleOp(name = "Drive Only (hub + motors)", group = "Test")
-class DriveOnlyOpMode : LinearOpMode() {
-
-    override fun runOpMode() {
-        // boot probe: this OpMode touches ONLY the 4 drive motors — if even
-        // those are missing, say so instead of crashing.
-        val hw = HardwareProbe.probe(hardwareMap)
-        if (!hw.driveMotors) {
-            while (!isStopRequested) {
-                telemetry.addLine("!! DRIVE MOTORS NOT DETECTED !!")
-                telemetry.addLine("Check the Driver Station configuration.")
-                telemetry.update()
-                sleep(50) // don't busy-spin a core during INIT
-            }
-            return
-        }
-
-        // Touches ONLY frontleft/frontright/backleft/backright.
-        val drivetrain = Drivetrain()
-
-        telemetry.addLine("DRIVE ONLY: hub + 4 drive motors, nothing else.")
-        telemetry.addLine("LEFT STICK drive / RIGHT STICK turn")
-        telemetry.addLine("LB slow mode | dpad UP/DOWN encoder nudge")
-        telemetry.update()
-        waitForStart()
-
-        while (opModeIsActive()) {
-            NextMotor.motorEventLoop.poll()
-            val forward = -gamepad1.left_stick_y.toDouble()
-            val strafe = gamepad1.left_stick_x.toDouble()
-            val turn = gamepad1.right_stick_x.toDouble()
-            val scale = if (gamepad1.left_bumper) 0.3 else 1.0
-
-            if (gamepad1.dpad_up || gamepad1.dpad_down) {
-                // small relative encoder move — also proves position control
-                val cm = if (gamepad1.dpad_up) 5.0 else -5.0
-                drivetrain.driveForward(cm, speed = 0.25)
-                sleep(400)
-            } else {
-                drivetrain.driveTeleOp(forward * scale, strafe * scale, turn * scale)
-            }
-
-            val motors = listOf(
-                "FL" to drivetrain.FrontLeft, "FR" to drivetrain.FrontRight,
-                "BL" to drivetrain.BackLeft, "BR" to drivetrain.BackRight,
-            )
-            for (name in motors) {
-                val (label, m) = name
-                val vel = try {
-                    m.encoderVelocity.into(dev.nextftc.units.RotationsPerMinute)
-                } catch (_: Exception) {
-                    0.0
-                }
-                val pos = try {
-                    m.encoderPosition.into(dev.nextftc.units.Radians)
-                } catch (_: Exception) {
-                    0.0
-                }
-                telemetry.addData(
-                    label,
-                    String.format(Locale.US, "%.0f RPM, %.1f rad", vel, pos),
-                )
-            }
-            telemetry.addData("slow", if (gamepad1.left_bumper) "ON" else "off")
-            telemetry.update()
-        }
-
-        drivetrain.driveTeleOp(0.0, 0.0, 0.0) // stop
-        NextMotor.motorEventLoop.poll()
-    }
-}
 // ============================================================================
 // ============ Neural Net Test (was NnTestOpMode.kt) ============
 // ============================================================================
@@ -740,6 +593,7 @@ class NnTestOpMode : LinearOpMode() {
             return
         }
 
+        BlackBox.start(hardwareMap.appContext, "nn_test")
         ShotPredictor.ensureLoaded(hardwareMap.appContext)
         val ballLocator = BallLocator()
         val detector = DetectorProcessor(hardwareMap.appContext)
@@ -747,7 +601,14 @@ class NnTestOpMode : LinearOpMode() {
             hardwareMap,
             extraUpProcessors = emptyList(),
             extraFrontProcessors = ballLocator.processors + detector,
+            previewInitiallyEnabled = true,
         )
+
+        val cpuProfiler = ProcfsCpuProfiler(nativeHeapBytes = {
+            android.os.Debug.getNativeHeapAllocatedSize()
+        })
+        val cpuGate = RateGate(1_000_000_000L)
+        var cpuSnapshot: CpuSnapshot? = null
 
         telemetry.addData("Detector", if (detector.loaded) "model loaded" else "no model file")
         telemetry.addData("Detector mode", NN_DETECTOR_MODE.name)
@@ -757,6 +618,44 @@ class NnTestOpMode : LinearOpMode() {
 
         while (opModeIsActive()) {
             vision.periodic()
+            val now = System.nanoTime()
+            if (cpuGate.tryAcquire(now)) {
+                cpuSnapshot = cpuProfiler.sample()
+                cpuSnapshot?.let { cpu ->
+                    BlackBox.log(
+                        "record" to "cpu",
+                        "processPercent" to cpu.processCpuPercent,
+                        "javaHeapMb" to cpu.javaHeapMb,
+                        "nativeHeapMb" to cpu.nativeHeapMb,
+                        "threads" to cpu.threads.take(8).map {
+                            mapOf("tid" to it.threadId, "name" to it.name, "percent" to it.cpuPercent)
+                        },
+                    )
+                }
+            }
+            cpuSnapshot?.let { cpu ->
+                telemetry.addData(
+                    "CPU / heap MB",
+                    "%s | J %.0f N %s".format(
+                        formatCpuPercent(cpu.processCpuPercent), cpu.javaHeapMb,
+                        cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                    ),
+                )
+                cpu.threads.take(3).forEach { thread ->
+                    telemetry.addData("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
+                }
+            }
+            vision.addTelemetry(telemetry)
+            telemetry.addData("HSV processing", "%.2f ms".format(ballLocator.processingMs()))
+            val hsvBreakdown = ballLocator.processingBreakdown()
+            telemetry.addData("HSV conversion", "%.2f ms".format(hsvBreakdown.hsvConversionMs))
+            hsvBreakdown.sourceMs.entries.sortedByDescending { it.value }.take(3).forEach { source ->
+                telemetry.addData("HSV ${source.key}", "%.2f ms".format(source.value))
+            }
+            telemetry.addData(
+                "NN worker",
+                "%.1f ms | dropped %d".format(detector.inferenceMs(), detector.droppedFrames()),
+            )
 
             val targets = ballLocator.visibleTargets()
             val nn = NeuralReferee.latest()
@@ -798,243 +697,6 @@ class NnTestOpMode : LinearOpMode() {
         }
 
         vision.close()
-    }
-}
-// ============================================================================
-// ============ Experiment + CustomTeleOp (was main.kt) ============
-// NOTE: there are intentionally NO top-level hardware singletons anymore.
-// NextMotor binds itself to the shared NextFTC event loop at construction,
-// so eagerly constructing motors for devices that aren't configured would
-// crash the app on a background thread (e.g. a one-wheel-flywheel test
-// robot). Every OpMode now constructs exactly what its HardwareProbe says
-// exists — see hardware.kt (HardwareProbe).
-// ============================================================================
-@TeleOp(name = "Experiment (test bench)", group = "Test")
-class Experiment : LinearOpMode() {
-    override fun runOpMode() { // setup, code runs once
-        // boot probe: no drive motors configured -> nothing to run
-        val hw = HardwareProbe.probe(hardwareMap)
-        if (!hw.driveMotors) {
-            while (!isStopRequested) {
-                telemetry.addLine("!! DRIVE MOTORS NOT DETECTED !!")
-                telemetry.addLine("Check the Driver Station configuration.")
-                telemetry.update()
-                sleep(50)
-            }
-            return
-        }
-
-        // Local, probe-gated instances — see the note above the file.
-        val drivetrain = Drivetrain()
-        val teleOp = CustomTeleOp(drivetrain)
-        val loader = Loader().also { it.home() }
-
-        telemetry.addLine("EXPERIMENT: waits for START, then runs the drive sequence.")
-        telemetry.update()
-        // Never move during INIT — the sequence only runs once the match/driver
-        // has actually started the OpMode.
-        waitForStart()
-
-        drivetrain.driveForward(10.0)
-        sleepPolling(5000)
-        drivetrain.driveBackward(100.0)
-        sleepPolling(5000)
-        drivetrain.driveRight(100.0)
-        sleepPolling(5000)
-        drivetrain.driveLeft(100.0)
-        sleepPolling(5000)
-        drivetrain.turn(90.0)
-        sleepPolling(5000)
-        // Test new driveAtAngle function
-        drivetrain.driveAtAngle(50.0, 45.0) // Diagonal 45 deg for 50 cm
-        sleepPolling(5000)
-        drivetrain.driveAtAngle(60.0, 15.0) // 15 deg for 60 cm
-        sleepPolling(5000)
-        drivetrain.flushMotors()
-        NextMotor.motorEventLoop.poll()
-
-        while (opModeIsActive()) { // main loop
-            NextMotor.motorEventLoop.poll()
-            // Use THIS OpMode's gamepad1: the old global `controller` captured
-            // BlocksOpModeCompanion.gamepad1 at class-load time, which is only
-            // ever populated by the Blocks runtime and never updates for a
-            // Kotlin OpMode (null -> guaranteed NPE, or a dead stale object).
-            teleOp.refresh(gamepad1)
-
-            // Shooter/loader test bench: X (hold) indexes one ball per stroke
-            // into the (possibly spinning) flywheel, Y (tap) homes the loader.
-            if (gamepad1.x) loader.stroke()
-            if (gamepad1.y) loader.home()
-            telemetry.addData("LOADER", "phase %s, %d strokes".format(loader.phase.name, loader.strokeCount))
-            telemetry.update()
-        }
-    }
-}
-/**
- * Minimal gamepad-to-drivetrain adapter used by the [Experiment] OpMode
- * (merged here from the old TeleOP.kt — it belongs with the robot singletons).
- */
-class CustomTeleOp(
-    private val drivetrain: Drivetrain
-) {
-    fun refresh(gamepad: Gamepad) {
-        val forward = -gamepad.left_stick_y.toDouble()
-        val strafe = gamepad.left_stick_x.toDouble()
-        val turn = gamepad.right_stick_x.toDouble()
-
-        drivetrain.driveTeleOp(forward, strafe, turn)
-    }
-}
-
-/** Sleeps while polling the NextFTC motor event loop so position/velocity
- *  setpoints keep updating during blind waits. */
-private fun LinearOpMode.sleepPolling(ms: Long) {
-    val end = System.currentTimeMillis() + ms
-    while (System.currentTimeMillis() < end) {
-        NextMotor.motorEventLoop.poll()
-        sleep(10)
-    }
-    NextMotor.motorEventLoop.poll()
-}
-
-/**
- * ============ DRIVETRAIN SETUP & VERIFY — the bring-up bench ============
- *
- * Verifies the DrivetrainSpec measurements BEFORE trusting any position move.
- * Everything printed derives from the spec — you bring a tape measure.
- *
- *  INIT: prints every derived constant (ticks/rev, cm-per-tick, RR params).
- *  A (tap):  spin all drive wheels at 0.25 power for 1s -> reports each
- *            motor's encoder ticks + sign (verify ticks match the spec and
- *            fix `direction` in motors.kt for any motor that runs backward).
- *  B (tap):  commands a 50 cm straight crawl -> shows the exact tick count
- *            to expect; tape-measure the result and compare.
- *  X (hold): LIVE encoder readout (drive motors + dead wheels). Push the
- *            robot by hand: forward 1 m -> par0/par1 should both read
- *            POSITIVE (~spec) ticks; strafe left 1 m -> perp reads POSITIVE.
- *            If any pod counts the WRONG WAY, flip its *_REVERSED flag in
- *            DrivetrainSpec (never rewire the hub).
- */
-@TeleOp(name = "Drivetrain Setup & Verify", group = "Test")
-class DrivetrainSetupOpMode : LinearOpMode() {
-
-    override fun runOpMode() {
-        val drivetrain = Drivetrain()
-        val frontLeft = hardwareMap.get(DcMotorEx::class.java, DrivetrainFrontLeft)
-        val frontRight = hardwareMap.get(DcMotorEx::class.java, DrivetrainFrontRight)
-        val backLeft = hardwareMap.get(DcMotorEx::class.java, DrivetrainBackLeft)
-        val backRight = hardwareMap.get(DcMotorEx::class.java, DrivetrainBackRight)
-        fun deadWheel(name: String): DcMotorEx? = try {
-            hardwareMap.get(DcMotorEx::class.java, name)
-        } catch (_: Exception) {
-            null
-        }
-        val par0 = deadWheel(DEAD_WHEEL_PAR0_NAME)
-        val par1 = deadWheel(DEAD_WHEEL_PAR1_NAME)
-        val perp = deadWheel(DEAD_WHEEL_PERP_NAME)
-
-        fun snapshot(): List<Int> = listOf(
-            frontLeft.currentPosition, frontRight.currentPosition,
-            backLeft.currentPosition, backRight.currentPosition,
-            par0?.currentPosition ?: 0, par1?.currentPosition ?: 0, perp?.currentPosition ?: 0,
-        )
-
-        for (pair in DrivetrainSpec.summary()) {
-            telemetry.addData(pair.first, pair.second)
-        }
-        telemetry.addData("Dead wheels", if (par0 != null && par1 != null && perp != null) "configured" else "not configured")
-        telemetry.addLine("A: spin test 1s | B: 50cm crawl | X(hold): live encoders")
-        telemetry.update()
-        waitForStart()
-
-        var lastA = false
-        var lastB = false
-        var base = snapshot()
-
-        while (opModeIsActive()) {
-            // Position/velocity moves through NextFTC need the event loop polled.
-            dev.nextftc.hardware.actuators.NextMotor.motorEventLoop.poll()
-            val now = snapshot()
-
-            // ---- A: 1-second spin test ----
-            if (gamepad1.a && !lastA) {
-                base = snapshot()
-                for (m in listOf(frontLeft, frontRight, backLeft, backRight)) m.power = 0.25
-                sleep(1000)
-                for (m in listOf(frontLeft, frontRight, backLeft, backRight)) m.power = 0.0
-                val after = snapshot()
-                val names = listOf("FL", "FR", "BL", "BR")
-                for (i in 0..3) {
-                    val ticks = after[i] - base[i]
-                    val expectedSign = if (i == 1 || i == 3) "-" else "+" // FR/BR face backward
-                    telemetry.addData(
-                        "${names[i]} spin",
-                        "%+d ticks (%s fwd expected; ~%.0f%% of %.0f t/rev)".format(
-                            ticks, expectedSign,
-                            kotlin.math.abs(ticks).toDouble() / DrivetrainSpec.driveTicksPerWheelRev * 100.0,
-                            DrivetrainSpec.driveTicksPerWheelRev,
-                        ),
-                    )
-                }
-                telemetry.update()
-                sleep(3000)
-            }
-
-            // ---- B: 50 cm straight crawl ----
-            if (gamepad1.b && !lastB) {
-                base = snapshot()
-                drivetrain.driveForward(50.0, 0.25)
-                // Poll while waiting, or the position controller never moves the motors.
-                val crawlEnd = System.currentTimeMillis() + 4000
-                while (System.currentTimeMillis() < crawlEnd) {
-                    dev.nextftc.hardware.actuators.NextMotor.motorEventLoop.poll()
-                    sleep(20)
-                }
-                drivetrain.flushMotors()
-                dev.nextftc.hardware.actuators.NextMotor.motorEventLoop.poll()
-                val after = snapshot()
-                telemetry.addData(
-                    "50cm crawl",
-                    "expected %+d ticks/wheel (FL measured %+d)".format(
-                        DrivetrainSpec.cmToWheelTicks(50.0), after[0] - base[0],
-                    ),
-                )
-                telemetry.addLine("Tape-measure: did the robot move 50 cm?")
-                telemetry.update()
-                sleep(3000)
-            }
-
-            lastA = gamepad1.a
-            lastB = gamepad1.b
-
-            // ---- X (hold): live encoder readout for hand pushes ----
-            if (gamepad1.x) {
-                telemetry.addData("FL/FR/BL/BR", "%d %d %d %d".format(now[0], now[1], now[2], now[3]))
-                telemetry.addData(
-                    "par0/par1/perp",
-                    "%d %d %d%s".format(
-                        now[4], now[5], now[6],
-                        if (par0 == null) " (pods not configured)" else "",
-                    ),
-                )
-                telemetry.addData(
-                    "1m push should read",
-                    "par0/par1 ~%.0f ticks; perp ~%.0f ticks (STRAFE 1m)".format(
-                        100.0 / DrivetrainSpec.driveCmPerTick, // rough guide via drive ticks
-                        100.0 / 2.54 / DrivetrainSpec.deadWheelInPerTick,
-                    ),
-                )
-                telemetry.addData("par0/par1 (1m fwd)", "~%.0f ticks".format(100.0 / 2.54 / DrivetrainSpec.deadWheelInPerTick))
-                telemetry.update()
-            } else {
-                for (pair in DrivetrainSpec.summary()) telemetry.addData(pair.first, pair.second)
-                telemetry.addData("Dead wheels", if (par0 != null && par1 != null && perp != null) "configured" else "not configured")
-                telemetry.addLine("A: spin test 1s | B: 50cm crawl | X(hold): live encoders")
-                telemetry.update()
-            }
-        }
-
-        drivetrain.flushMotors()
-        dev.nextftc.hardware.actuators.NextMotor.motorEventLoop.poll()
+        BlackBox.stop()
     }
 }

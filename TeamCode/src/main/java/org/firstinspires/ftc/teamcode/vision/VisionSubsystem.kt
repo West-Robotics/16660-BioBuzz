@@ -14,11 +14,14 @@ import java.util.concurrent.atomic.AtomicReference
 import org.firstinspires.ftc.robotcore.external.Telemetry
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.FRONT_CAM_NAME
+import org.firstinspires.ftc.teamcode.MultiColorBallProcessor
 import org.firstinspires.ftc.teamcode.UP_CAM_NAME
 import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
 import org.firstinspires.ftc.teamcode.roadrunner.PoseCorrector
 import org.firstinspires.ftc.vision.VisionPortal
 import org.firstinspires.ftc.vision.VisionProcessor
+import org.firstinspires.ftc.vision.apriltag.AprilTagProcessor
+import org.opencv.core.Core
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -48,10 +51,14 @@ import kotlin.math.sin
  * headingTrust — heading is depth-free (usable from any mount angle), while
  * translation trust depends on the constant-depth assumption holding.
  */
-class HybridPoseEstimator(
-    private val upProcessor: VisionCameraProcessor,
-    private val frontProcessor: VisionCameraProcessor,
+class HybridPoseEstimator internal constructor(
+    private val upObservation: () -> CameraObservation?,
+    private val frontObservation: () -> CameraObservation?,
 ) : PoseCorrector {
+    constructor(
+        upProcessor: VisionCameraProcessor,
+        frontProcessor: VisionCameraProcessor,
+    ) : this(upProcessor::latestObservation, frontProcessor::latestObservation)
 
     private val snapshotRef = AtomicReference<VisionSnapshot?>(null)
 
@@ -60,6 +67,7 @@ class HybridPoseEstimator(
     private var stateEnteredNanos = 0L
     private var lastSwitchNanos = 0L
     private var lastGoodVisionNanos = 0L
+    private var usableVisionSinceNanos = 0L
 
     // ---- Visual pose dead reckoning ----
     private var visualPose = Pose2d(0.0, 0.0, 0.0)
@@ -88,8 +96,8 @@ class HybridPoseEstimator(
      * visual estimate after sustained vision loss.
      */
     fun update(nowNanos: Long, rrPose: Pose2d) {
-        val up = fresh(upProcessor.latestObservation(), nowNanos)
-        val front = fresh(frontProcessor.latestObservation(), nowNanos)
+        val up = fresh(upObservation(), nowNanos)
+        val front = fresh(frontObservation(), nowNanos)
 
         val upConf = up?.confidence ?: 0.0
         val frontConf = front?.confidence ?: 0.0
@@ -207,6 +215,12 @@ class HybridPoseEstimator(
         val dwellOk = msBetween(lastSwitchNanos, nowNanos) >= VisionTuning.STATE_DWELL_MS
 
         val usableVision = overallConfidence >= VisionTuning.FUSION_MIN_CONFIDENCE
+        if (usableVision) {
+            if (usableVisionSinceNanos == 0L) usableVisionSinceNanos = nowNanos
+        } else {
+            usableVisionSinceNanos = 0L
+        }
+        val recoveredForMs = if (usableVision) msBetween(usableVisionSinceNanos, nowNanos) else 0.0
         val lostForMs = if (usableVision) 0.0 else msBetween(lastGoodVisionNanos, nowNanos)
 
         if (!dwellOk) return
@@ -231,7 +245,7 @@ class HybridPoseEstimator(
                 else -> state
             }
             VisionState.LOST -> when {
-                usableVision && msBetween(lastGoodVisionNanos, nowNanos) >= VisionTuning.STATE_RECOVER_MS -> VisionState.RECOVERING
+                recoveredForMs >= VisionTuning.STATE_RECOVER_MS -> VisionState.RECOVERING
                 else -> state
             }
             VisionState.RECOVERING -> when {
@@ -368,16 +382,21 @@ class HybridPoseEstimator(
  */
 class VisionSubsystem(
     hardwareMap: HardwareMap,
-    extraUpProcessors: List<VisionProcessor> = emptyList(),
-    extraFrontProcessors: List<VisionProcessor> = emptyList(),
+    private val extraUpProcessors: List<VisionProcessor> = emptyList(),
+    private val extraFrontProcessors: List<VisionProcessor> = emptyList(),
+    localizationInitiallyEnabled: Boolean = false,
+    previewInitiallyEnabled: Boolean = false,
 ) : Mechanism {
 
-    val upProcessor = VisionCameraProcessor(CameraId.UP)
-    val frontProcessor = VisionCameraProcessor(CameraId.FRONT)
+    init {
+        Core.setNumThreads(1)
+    }
 
-    // Frame grabbers (one per camera) — optional, controlled by FRAME_CAPTURE_ENABLED
-    val upFrameGrabber = FrameGrabProcessor("up_camera")
-    val frontFrameGrabber = FrameGrabProcessor("front_camera")
+    val upProcessor = VisionCameraProcessor(CameraId.UP, localizationInitiallyEnabled, previewInitiallyEnabled)
+    val frontProcessor = VisionCameraProcessor(CameraId.FRONT, localizationInitiallyEnabled, previewInitiallyEnabled)
+
+    @Volatile
+    private var previewEnabled = previewInitiallyEnabled
 
     /** The two cameras are two observation sources for ONE pose estimate. */
     val fusion = HybridPoseEstimator(upProcessor, frontProcessor)
@@ -415,8 +434,10 @@ class VisionSubsystem(
             VisionPortal.Builder()
                 .setCamera(hardwareMap.get(WebcamName::class.java, UP_CAM_NAME))
                 .setCameraResolution(Size(VisionTuning.UP_CAM_WIDTH, VisionTuning.UP_CAM_HEIGHT))
+                .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
                 .setLiveViewContainerId(portalViewIds[0])
-                .addProcessors(upProcessor, upFrameGrabber, *extraUpProcessors.toTypedArray())
+                .setShowStatsOverlay(true)
+                .addProcessors(upProcessor, *extraUpProcessors.toTypedArray())
                 .build()
         } else {
             null
@@ -427,10 +448,11 @@ class VisionSubsystem(
             VisionPortal.Builder()
                 .setCamera(hardwareMap.get(WebcamName::class.java, FRONT_CAM_NAME))
                 .setCameraResolution(Size(VisionTuning.FRONT_CAM_WIDTH, VisionTuning.FRONT_CAM_HEIGHT))
+                .setStreamFormat(VisionTuning.CAMERA_STREAM_FORMAT)
                 .setLiveViewContainerId(portalViewIds[1])
+                .setShowStatsOverlay(true)
                 .addProcessors(
                     frontProcessor,
-                    frontFrameGrabber,
                     *extraFrontProcessors.toTypedArray(),
                     // Single-camera mode: the surviving front camera also
                     // carries the UP camera's processors (AprilTags, overlays).
@@ -441,12 +463,58 @@ class VisionSubsystem(
             null
         }
 
+    init {
+        setAprilTagsEnabled(false)
+        setContourCaptureEnabled(previewInitiallyEnabled)
+        if (!previewInitiallyEnabled) {
+            upPortal?.stopLiveView()
+            frontPortal?.stopLiveView()
+        }
+    }
+
     /** Compact camera-mode line for telemetry. */
     val cameraMode: String = when {
         hasUpCamera && hasFrontCamera -> "2 cameras (up+front hybrid)"
         hasUpCamera -> "1 camera [UP] — front jobs ride on it"
         hasFrontCamera -> "1 camera [FRONT] — up jobs ride on it"
         else -> "NO CAMERAS — vision inactive"
+    }
+
+    fun setLocalizationEnabled(enabled: Boolean) {
+        upProcessor.setProcessingEnabled(enabled)
+        frontProcessor.setProcessingEnabled(enabled)
+    }
+
+    fun localizationEnabled(): Boolean = upProcessor.isProcessingEnabled()
+
+    fun setAprilTagsEnabled(enabled: Boolean) {
+        val portal = if (aprilTagCameraId == CameraId.UP) upPortal else frontPortal
+        for (processor in extraUpProcessors.filterIsInstance<AprilTagProcessor>()) {
+            portal?.setProcessorEnabled(processor, enabled)
+        }
+    }
+
+    private fun setContourCaptureEnabled(enabled: Boolean) {
+        for (processor in extraUpProcessors + extraFrontProcessors) {
+            (processor as? MultiColorBallProcessor)?.setContourOverlayEnabled(enabled)
+        }
+    }
+
+    fun previewEnabled(): Boolean = previewEnabled
+
+    fun setPreviewEnabled(enabled: Boolean) {
+        if (previewEnabled == enabled) return
+        previewEnabled = enabled
+        setContourCaptureEnabled(enabled)
+        upProcessor.setDebugOverlayEnabled(enabled)
+        frontProcessor.setDebugOverlayEnabled(enabled)
+        if (enabled) {
+            upPortal?.resumeLiveView()
+            frontPortal?.resumeLiveView()
+        } else {
+            upPortal?.stopLiveView()
+            frontPortal?.stopLiveView()
+        }
     }
 
     private var lastRrPose = Pose2d(0.0, 0.0, 0.0)
@@ -460,6 +528,7 @@ class VisionSubsystem(
      * enable per-OpMode with [MecanumDrive.visionCorrectionEnabled].
      */
     fun attachTo(drive: MecanumDrive, enableCorrections: Boolean = VisionTuning.FUSION_ENABLED_DEFAULT) {
+        if (enableCorrections) setLocalizationEnabled(true)
         drive.poseCorrector = fusion
         drive.visionCorrectionEnabled = enableCorrections
         fusion.seed(drive.pose)
@@ -504,6 +573,17 @@ class VisionSubsystem(
         val s = fusion.latestSnapshot()
         val fmt = { v: Double -> String.format(Locale.US, "%.2f", v) }
 
+        t.addData("UP CAM fps", String.format(Locale.US, "%.1f", upPortal?.fps ?: 0f))
+        t.addData("FRONT CAM fps", String.format(Locale.US, "%.1f", frontPortal?.fps ?: 0f))
+        t.addData("VISION preview", if (previewEnabled) "ON" else "on-demand OFF")
+        t.addData(
+            "VISION localization",
+            if (localizationEnabled()) {
+                "%.1f / %.1f ms".format(upProcessor.processingMs(), frontProcessor.processingMs())
+            } else {
+                "on-demand OFF"
+            },
+        )
         for (obs in listOfNotNull(s?.up, s?.front)) {
             val label = if (obs.cameraId == CameraId.UP) "UP CAM" else "FRONT CAM"
             t.addData("$label fps", fmt(obs.fps))
@@ -542,8 +622,13 @@ class VisionSubsystem(
     }
 
     fun close() {
-        upPortal?.close()
-        frontPortal?.close()
+        VisionShutdown.close(listOf(upPortal, frontPortal)) {
+            runCatching { upProcessor.close() }
+            runCatching { frontProcessor.close() }
+            for (processor in extraUpProcessors + extraFrontProcessors) {
+                runCatching { (processor as? AutoCloseable)?.close() }
+            }
+        }
     }
 
     private fun cameraExists(hardwareMap: HardwareMap, name: String): Boolean =
@@ -600,11 +685,14 @@ fun visionGuidance(
     var lastStrafe = 0.0
     var lastTurn = 0.0
     var confidenceOk = false
+    var localizationWasEnabled = false
 
     val builder: CommandBuilder = Command.build()
         .requiring(drive, vision)
 
     builder.setStart {
+        localizationWasEnabled = vision.localizationEnabled()
+        vision.setLocalizationEnabled(true)
         beginNanos = System.nanoTime()
         settleFrames = 0
         lastForward = 0.0; lastStrafe = 0.0; lastTurn = 0.0
@@ -678,6 +766,7 @@ fun visionGuidance(
     }
 
     builder.setEnd {
+        vision.setLocalizationEnabled(localizationWasEnabled)
         drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
     }
 

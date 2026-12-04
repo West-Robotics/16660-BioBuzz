@@ -50,10 +50,17 @@ object BlackBox {
     var active = false
         private set
 
-    private var writer: BufferedWriter? = null
+    private data class LogLine(val text: String = "", val flush: Boolean = false, val stop: Boolean = false)
+    private class LogSession(
+        val writer: BufferedWriter,
+        val queue: java.util.concurrent.ArrayBlockingQueue<LogLine>,
+        @Volatile var accepting: Boolean = true,
+    )
+
+    private var logSession: LogSession? = null
     private var sessionDir: File? = null
     private val frameDirs = HashMap<String, File>()
-    private var linesSinceFlush = 0
+    private var logThread: Thread? = null
     private var droppedLines = 0L
 
     /** Approximate bytes written by frame JPEGs this session (budget guard). */
@@ -77,53 +84,92 @@ object BlackBox {
             val dir = File(root, "${label}_${System.currentTimeMillis()}")
             dir.mkdirs()
             sessionDir = dir
-            writer = BufferedWriter(FileWriter(File(dir, "state.jsonl")))
+            val session = LogSession(
+                BufferedWriter(FileWriter(File(dir, "state.jsonl"))),
+                java.util.concurrent.ArrayBlockingQueue(4096),
+            )
+            logSession = session
+            logThread = Thread({ writeLogLoop(session) }, "BlackBox-state-writer").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+                start()
+            }
             active = true
             frameBytesSaved = 0
             event("session_start", "label" to label, "version" to 1)
             true
         } catch (_: Exception) {
             active = false
+            try {
+                logSession?.writer?.close()
+            } catch (_: Exception) {
+            }
+            logSession = null
             false
         }
     }
 
     /**
      * Appends one state line. Values must be JSON-friendly primitives or
-     * nested Maps/Lists. Never throws — logging must be able to fail silently
-     * rather than hurt the control loop. Calls are serialized so the OpMode
-     * loop and vision threads can both log safely.
+     * nested Maps/Lists. JSON is queued to one background writer so disk latency
+     * never blocks the OpMode or camera threads. A full queue drops state lines
+     * rather than stalling the robot; event flush ordering is preserved.
      */
-    @Synchronized
     fun log(vararg fields: Pair<String, Any?>) {
-        val w = writer ?: return
+        enqueue(flush = false, fields = fields)
+    }
+
+    /** A state line tagged with an event type — phase changes, shots, jams... */
+    fun event(type: String, vararg fields: Pair<String, Any?>) {
+        val eventFields = arrayOf("event" to type, *fields)
+        enqueue(flush = true, fields = eventFields)
+    }
+
+    @Synchronized
+    private fun enqueue(flush: Boolean, fields: Array<out Pair<String, Any?>>) {
+        val session = logSession ?: return
+        if (!active || !session.accepting) return
         try {
             val o = JSONObject()
             o.put("t", System.currentTimeMillis())
             o.put("tn", System.nanoTime())
             for ((k, v) in fields) o.put(k, v)
-            w.write(o.toString())
-            w.write("\n")
-            if (++linesSinceFlush >= 20) {
-                w.flush()
-                linesSinceFlush = 0
-            }
+            if (!session.queue.offer(LogLine(o.toString() + "\n", flush))) droppedLines++
         } catch (_: Exception) {
             droppedLines++
         }
     }
 
-    /** A state line tagged with an event type — phase changes, shots, jams... */
-    @Synchronized
-    fun event(type: String, vararg fields: Pair<String, Any?>) {
-        log("event" to type, *fields)
+    private fun writeLogLoop(session: LogSession) {
+        val w = session.writer
         try {
-            writer?.flush()
-        } catch (_: Exception) {
+            var linesSinceFlush = 0
+            while (true) {
+                val line = session.queue.take()
+                if (line.stop) break
+                try {
+                    w.write(line.text)
+                    if (line.flush || ++linesSinceFlush >= 20) {
+                        w.flush()
+                        linesSinceFlush = 0
+                    }
+                } catch (_: Exception) {
+                    droppedLines++
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            try {
+                w.flush()
+                w.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
     /** Session folder for one camera's frames, or null when inactive. */
+    @Synchronized
     fun framesDirFor(camera: String): File? {
         if (!active) return null
         val dir = sessionDir ?: return null
@@ -137,6 +183,7 @@ object BlackBox {
         active && frameBytesSaved < BLACKBOX_MAX_SESSION_MB * 1024.0 * 1024.0
 
     /** Called by FrameGrabProcessor after a successful JPEG write. */
+    @Synchronized
     fun noteFrame(camera: String, file: String, captureNanos: Long, bytes: Int) {
         frameBytesSaved += bytes
         log("frame" to camera, "file" to file, "captureNanos" to captureNanos)
@@ -145,27 +192,37 @@ object BlackBox {
     /** Ends the session and flushes everything to disk. Call in finally {}. */
     @Synchronized
     fun stop() {
-        if (!active && writer == null) {
+        val session = logSession
+        if (!active && session == null) {
             sessionDir = null
             frameDirs.clear()
             return
         }
+        active = false
+        session?.accepting = false
         try {
-            writer?.flush()
-            writer?.close()
-        } catch (_: Exception) {
+            val stopQueued = session?.queue?.offer(
+                LogLine(stop = true), 2, java.util.concurrent.TimeUnit.SECONDS,
+            ) == true
+            if (stopQueued) {
+                logThread?.join(5000)
+            } else {
+                logThread?.interrupt()
+            }
+            if (logThread?.isAlive == true) logThread?.interrupt()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
+        logThread = null
+        logSession = null
         if (droppedLines > 0) {
-            // best effort: record the counter loss in the folder itself
             try {
                 sessionDir?.let { File(it, "DROPPED_LINES.txt").writeText("$droppedLines\n") }
             } catch (_: Exception) {
             }
         }
-        writer = null
         sessionDir = null
         frameDirs.clear()
-        active = false
         droppedLines = 0
     }
 }
@@ -178,49 +235,134 @@ object BlackBox {
  * (captureNanos) match the state.jsonl lines, so a computer can replay what
  * the robot "was thinking" frame by frame.
  *
- * Cost control: FRAME_CAPTURE_FPS per camera (default 5) and the session MB
- * budget in globals.kt. Runs on the vision thread and swallows its own errors
- * so it can never stall image processing.
+ * Cost control: BLACKBOX_FRAME_CAPTURE_FPS per camera (default 5) and the session
+ * MB budget in globals.kt. A bounded worker per camera owns JPEG encoding and
+ * disk I/O; if it falls behind, capture frames are dropped instead of blocking
+ * the vision thread.
  */
-class FrameGrabProcessor(private val camera: String) : VisionProcessor {
+class FrameGrabProcessor(private val camera: String) : VisionProcessor, AutoCloseable {
 
     @Volatile
     var enabled = true
 
-    private var lastSaveNanos = 0L
+    private val rateGate = RateGate((1e9 / BLACKBOX_FRAME_CAPTURE_FPS).toLong())
     private var frameCount = 0
+    private val queueLock = Object()
+    private var pending: Capture? = null
+    private var recycledFrame: Mat? = null
+    private var bgrFrame: Mat? = null
+    private var worker: Thread? = null
+    private var bgrReleased = false
 
-    override fun init(width: Int, height: Int, calibration: CameraCalibration?) {}
+    @Volatile
+    private var closed = false
+
+    private data class Capture(
+        val rgba: Mat,
+        val dir: File,
+        val name: String,
+        val captureNanos: Long,
+    )
+
+    override fun init(width: Int, height: Int, calibration: CameraCalibration?) {
+        if (worker == null) {
+            worker = Thread({ writeLoop() }, "BlackBox-$camera-JPEG").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+                start()
+            }
+        }
+    }
 
     override fun processFrame(frame: Mat?, captureTimeNanos: Long): Any? {
         val f = frame ?: return null
-        if (!enabled || !BlackBox.active) return null
-        val intervalNanos = (1e9 / BLACKBOX_FRAME_CAPTURE_FPS).toLong()
-        if (captureTimeNanos - lastSaveNanos < intervalNanos) return null
+        if (closed || !enabled || !BlackBox.active) return null
+        if (!rateGate.isDue(captureTimeNanos)) return null
+        synchronized(queueLock) {
+            if (pending != null) return null
+        }
         val dir = BlackBox.framesDirFor(camera) ?: return null
         if (!BlackBox.frameBudgetAvailable()) return null
 
-        lastSaveNanos = captureTimeNanos
-        var bgr: Mat? = null
-        return try {
-            val name = "frame_%06d.jpg".format(++frameCount)
-            val out = File(dir, name)
-            // VisionProcessor frames are 4-channel RGBA; imwrite would treat
-            // them as BGRA and silently save R/B-SWAPPED JPEGs (poisoning the
-            // offline HSV auto-labeling). Convert to BGR first, and only count
-            // the frame against the budget when the write actually succeeded.
-            val bgrMat = Mat()
-            Imgproc.cvtColor(f, bgrMat, Imgproc.COLOR_RGBA2BGR)
-            bgr = bgrMat
-            if (Imgcodecs.imwrite(out.absolutePath, bgrMat)) {
-                BlackBox.noteFrame(camera, name, captureTimeNanos, out.length().toInt())
+        synchronized(queueLock) {
+            if (closed || pending != null) return null
+            val copy = recycledFrame?.also { recycledFrame = null } ?: Mat()
+            try {
+                f.copyTo(copy)
+            } catch (_: Exception) {
+                copy.release()
+                return null
             }
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            bgr?.release()
+            pending = Capture(copy, dir, "frame_%06d.jpg".format(++frameCount), captureTimeNanos)
+            rateGate.markAccepted(captureTimeNanos)
+            queueLock.notifyAll()
         }
+        return null
+    }
+
+    private fun writeLoop() {
+        try {
+            while (true) {
+            val capture = synchronized(queueLock) {
+                while (pending == null && !closed) queueLock.wait()
+                if (closed) return@synchronized null
+                pending.also { pending = null }
+            } ?: break
+
+            try {
+                val bgr = bgrFrame ?: Mat().also { bgrFrame = it }
+                Imgproc.cvtColor(capture.rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+                val out = File(capture.dir, capture.name)
+                if (Imgcodecs.imwrite(out.absolutePath, bgr) && !closed) {
+                    BlackBox.noteFrame(camera, capture.name, capture.captureNanos, out.length().toInt())
+                }
+            } catch (_: Exception) {
+            } finally {
+                recycle(capture.rgba)
+            }
+            }
+        } finally {
+            releaseBgr()
+        }
+    }
+
+    private fun releaseBgr() {
+        synchronized(queueLock) {
+            if (bgrReleased) return
+            bgrReleased = true
+        }
+        bgrFrame?.release()
+        bgrFrame = null
+    }
+
+    private fun recycle(frame: Mat) {
+        synchronized(queueLock) {
+            if (!closed && recycledFrame == null) {
+                recycledFrame = frame
+                return
+            }
+        }
+        frame.release()
+    }
+
+    override fun close() {
+        val thread = synchronized(queueLock) {
+            if (!closed) {
+                closed = true
+                pending?.rgba?.release()
+                pending = null
+                recycledFrame?.release()
+                recycledFrame = null
+                queueLock.notifyAll()
+            }
+            worker
+        }
+        if (thread == null) {
+            releaseBgr()
+            return
+        }
+        thread.join(2000)
+        if (!thread.isAlive) worker = null
     }
 
     override fun onDrawFrame(
@@ -238,6 +380,9 @@ class FrameGrabProcessor(private val camera: String) : VisionProcessor {
  * (~10 Hz). The core class stays Black-Box-free (identical to master); the
  * branch adds the logging as an extension so every call site is unchanged.
  */
+private val worldModelLogGate = RateGate((1e9 / BLACKBOX_STATE_LOG_HZ).toLong())
+
 fun WorldModel.logToBlackBox() {
+    if (!BlackBox.active || !worldModelLogGate.tryAcquire(System.nanoTime())) return
     BlackBox.log(*(listOf("record" to "wm") + logPayload().map { (k, v) -> k to v }).toTypedArray())
 }

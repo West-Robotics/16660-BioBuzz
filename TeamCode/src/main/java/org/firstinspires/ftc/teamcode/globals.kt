@@ -1,8 +1,7 @@
 // i am used to in c++, where it is best practice to have all global variables in one file,
 // so they are all easy to change and modify
 package org.firstinspires.ftc.teamcode
-import org.firstinspires.ftc.vision.opencv.ColorRange
-import org.firstinspires.ftc.vision.opencv.ColorSpace
+import org.firstinspires.ftc.teamcode.vision.CameraOptics
 import org.opencv.core.Scalar
 
 var DEBUG_MODE = true
@@ -17,7 +16,6 @@ const val FlywheelLeftMotor = "flywheelleft"
 const val FlywheelRightMotor = "flywheelright"
 const val IntakeMotor = "intake"
 const val IntakeGearRatio = 1.0
-
 // Drivetrain geometry now DERIVES from the physical measurements in
 // drivetrainspec.kt (DrivetrainSpec) — edit the measurements there, not here.
 val WheelDiameterCm: Double = DrivetrainSpec.DRIVE_WHEEL_DIAMETER_CM
@@ -84,6 +82,11 @@ const val FLYWHEEL_PRIME_ENABLED = true
 const val FLYWHEEL_PRIME_RPM = 2000.0
 // Fire only when BOTH wheels are within this many RPM of the commanded speed.
 const val FLYWHEEL_SPEED_TOLERANCE_RPM = 150.0
+const val FLYWHEEL_STALL_MIN_COMMAND_RPM = 500.0
+const val FLYWHEEL_STALL_MAX_RPM = 150.0
+const val FLYWHEEL_STALL_CURRENT_A = 3.5      // MEASURE: above normal loaded current, below stall current
+const val FLYWHEEL_STALL_SUSTAIN_MS = 750.0   // brief ball-load dips must recover within this window
+const val FLYWHEEL_STALL_TARGET_DELTA_RPM = 250.0
 // How long the intake runs to feed one ball into the spinning flywheel.
 // (Legacy: firing now uses the LOADER below — this stays for manual/other uses.)
 const val FLYWHEEL_FEED_TIME_MS = 1200.0
@@ -146,11 +149,6 @@ const val SHOT_PREDICTOR_FILE = "nn/shot_predictor.json"
 const val BLACKBOX_ENABLED = true          // master switch
 const val BLACKBOX_FRAME_CAPTURE_FPS = 5.0 // JPEG frames/sec saved PER camera
 
-// ================== CAMERA FRAME CAPTURE (for post-match analysis) ==================
-const val FRAME_CAPTURE_ENABLED = true           // master toggle
-const val FRAME_CAPTURE_FPS = 5                  // max frames/sec per camera
-const val FRAME_CAPTURE_MAX_MB = 200             // total budget across both cameras
-const val FRAME_CAPTURE_DIR = "CameraFrames"     // subfolder under /sdcard/FIRST/
 const val BLACKBOX_MAX_SESSION_MB = 400.0   // storage budget per OpMode run
 const val BLACKBOX_STATE_LOG_HZ = 10.0     // state lines per second
 
@@ -161,10 +159,28 @@ const val WM_ROBOT_MAX_AGE_SEC = 6.0    // opponents are assumed to have moved b
 const val WM_CONFIDENCE_TAU_SEC = 10.0   // confidence decay time constant
 
 // -- Ball pursuit upgrades (COLLECT phase; see BioBuzzAutonomous.collectBalls) --
-const val WM_TRACK_EMA_ALPHA = 0.4        // track position smoothing on re-sight (0..1, higher = trust newer)
 const val WM_VISIBLE_FRESH_SEC = 0.3      // a track re-sighted within this is "visible now"
 const val DEAD_RECKON_MAX_AGE_SEC = 3.0   // chase an unseen ball's remembered spot for at most this long
 const val CHASE_MIN_CONTOUR_AREA_PX = 350.0 // smaller/farther blobs are remembered but not chased
+const val WM_MEASUREMENT_SIGMA_CM = 5.0   // MEASURE: calibrated floor-target position noise
+const val WM_CLIPPED_MEASUREMENT_SIGMA_CM = 20.0 // edge-clipped blobs cannot provide precise range
+const val WM_RANGE_SIGMA_FRACTION = 0.03  // additional range-proportional camera uncertainty
+const val WM_INITIAL_VELOCITY_SIGMA_CM_PER_SEC = 75.0
+const val WM_FILTER_ACCEL_NOISE_CM_PER_SEC2 = 35.0 // unmodeled contacts and rolling changes
+const val WM_GATE_SIGMA = 3.0             // statistical re-association gate, with WM_TRACK_MATCH_CM floor
+const val CHASE_MAX_SIGMA_CM = 35.0       // remembered position must remain at least this certain
+
+// MEASURE automatically: Camera Calibration (C270), B to start/stop a straight rolling-ball fit.
+const val BALL_ROLLING_DECELERATION_CM_PER_SEC2 = 55.0
+const val WM_OPPONENT_CONTACT_RADIUS_CM = 45.0 // robot half-width + ball radius + margin
+const val WM_CONTEST_LOOKAHEAD_SEC = 1.2
+const val WM_CONTEST_POSITION_SIGMA_CM = 35.0
+
+// Blind pickup is deliberately shorter and stricter than ordinary dead reckoning.
+const val TERMINAL_HANDOFF_CM = 55.0      // enter bounded blind mode only inside this range
+const val TERMINAL_BLIND_TIMEOUT_MS = 1400.0
+const val TERMINAL_MAX_SIGMA_CM = 22.0
+const val TERMINAL_BLIND_MAX_POWER = 0.18 // slower than visible pursuit; hard cap, not a target speed
 const val TARGET_SWITCH_CONFIRM_LOOPS = 3 // challenger must win this many consecutive planner picks to unseat a target
 const val AVOID_ROBOT_BEARING_DEG = 15.0   // robot blob within this of the target bearing blocks pursuit
 const val AVOID_ROBOT_STRAFE = 0.15        // sidestep power while dodging a blocking robot
@@ -198,6 +214,9 @@ const val TELEOP_INPUT_DEADZONE = 0.08       // sticks inside this count as "rel
 const val TELEOP_HOLD_POSITION_KP = 0.06      // hold correction power per INCH of drift (RR pose is inches)
 const val TELEOP_HOLD_HEADING_KP = 0.02      // hold turn power per degree of heading drift
 const val TELEOP_HOLD_MAX_POWER = 0.25       // cap on any single hold correction
+const val TELEOP_HOLD_MAX_MS = 2000.0        // then pause until fresh driver input (bench-safe)
+const val TELEOP_HOLD_POS_TOLERANCE_IN = 0.25
+const val TELEOP_HOLD_HEADING_TOLERANCE_DEG = 2.0
 
 // ================== ANTI-RAMMING / PUSH-RESISTANCE ==================
 // Push detection: when measured velocity diverges from commanded, an
@@ -212,6 +231,7 @@ const val ANCHOR_MAX_POWER = 0.85              // max corrective power during an
 const val ANCHOR_KP_POS = 0.15                 // position gain during anchor (per inch)
 const val ANCHOR_KP_HEADING = 0.08             // heading gain during anchor (per deg)
 const val ANCHOR_ENGAGE_GAMEPAD = true         // also allow manual engage via RIGHT_BUMPER+LB combo
+const val ANCHOR_MAX_MS = 1500.0               // then pause until the push condition clears
 
 // Vision fusion tightening on push: when pushed, trust vision corrections more
 const val PUSH_FUSION_MAX_GAIN = 0.35          // override FUSION_MAX_GAIN during push
@@ -272,7 +292,8 @@ const val INTAKE_JAM_CURRENT_A = 3.5      // amps above this (while spinning) = 
 const val INTAKE_JAM_SUSTAIN_MS = 300.0   // current must stay high this long
 const val INTAKE_COUGH_MS = 450.0         // reverse pulse to clear a jam
 const val INTAKE_MAX_COUGHS_PER_JAM = 3  // give up after this many reverse pulses
-const val TILT_GUARD_DEG = 28.0           // cut drive power beyond this pitch/roll
+const val TILT_GUARD_ENABLED = false     // automatic motor cutoff disabled; tilt telemetry remains available
+const val TILT_GUARD_DEG = 28.0           // used only when TILT_GUARD_ENABLED is true
 
 // Shadow mode: the planner watches human teleop and logs what it WOULD do.
 const val SHADOW_PLANNER_ENABLED = true
@@ -280,7 +301,7 @@ const val SHADOW_PLANNER_ENABLED = true
 // Strategic/Pathfinding Constants (BIOBUZZ)
 const val NECTAR_SCORE_MULTIPLIER = 2.0 // Nectar is worth more points than Pollen
 const val ROBOT_SPEED_CM_PER_SEC = 100.0 // Placeholder: Measure actual robot speed
-const val FLYWHEEL_SPINUP_SEC = 2.0 // Placeholder: informational only; spin-up runs in parallel with travel
+const val FLYWHEEL_SPINUP_SEC = 2.0 // stall guard ignores low RPM this long after a new speed target
 const val FLYWHEEL_PRESPIN_BALL_COUNT = 2 // Start warming the flywheel once we hold this many balls
 
 // ================== BIOBUZZ GAME LOGIC (tune these between matches) ==================
@@ -365,12 +386,12 @@ const val GROUND_CAM_NAME = "Webcam Ground"
 const val HIGH_CAM_NAME = "Webcam High"
 
 // --- Hybrid visual localization (two cameras with intentionally different views) ---
-// The UP camera (ceiling: rafters, trusses, lights, beams) and the FRONT camera
-// (field walls, perimeter, posts, corners, rigid structures) feed ONE pose estimator.
+// The upright, forward-facing HIGH camera observes field structures while the
+// upside-down GROUND camera observes floor pieces; both feed ONE pose estimator.
 // These default to the webcams already present in the hardware configuration;
 // change the names here if dedicated cameras are added.
-const val UP_CAM_NAME = HIGH_CAM_NAME      // MEASURE: camera angled upward at the ceiling
-const val FRONT_CAM_NAME = GROUND_CAM_NAME // MEASURE: camera facing forward at field structures
+const val UP_CAM_NAME = HIGH_CAM_NAME      // upright/normal, facing robot-forward
+const val FRONT_CAM_NAME = GROUND_CAM_NAME // upside down, 25 degrees from vertical toward robot-forward
 
 // MEASURE: the IMU device name in the hardware configuration ("imu" is the REV Hub default).
 const val RR_IMU_NAME = "imu"
@@ -382,8 +403,16 @@ const val CAMERA_WIDTH_PIXELS = 800
 const val CAMERA_HEIGHT_PIXELS = 448
 const val GROUND_CAM_WIDTH = 640
 const val GROUND_CAM_HEIGHT = 480
-const val C270_FOCAL_LENGTH_PIXELS = 543.0
-const val C270_HORIZONTAL_FOV_DEGREES = 47.0
+// Logitech publishes 55° diagonal FOV and 720p/30 fps, not calibrated horizontal intrinsics.
+// These nominal values assume the advertised diagonal refers to the full 4:3 sensor.
+const val C270_DIAGONAL_FOV_DEGREES = 55.0
+val C270_FOCAL_LENGTH_PIXELS = CameraOptics.focalLengthFromDiagonalFov(
+    GROUND_CAM_WIDTH, GROUND_CAM_HEIGHT, C270_DIAGONAL_FOV_DEGREES,
+)
+val C270_HORIZONTAL_FOV_DEGREES = CameraOptics.horizontalFovFromDiagonal(
+    C270_DIAGONAL_FOV_DEGREES, GROUND_CAM_WIDTH.toDouble() / GROUND_CAM_HEIGHT,
+)
+const val GROUND_CAM_TILT_FROM_VERTICAL_DEG = 25.0 // MEASURE: + tilts the down camera toward robot-forward
 const val POLLEN_PHYSICAL_WIDTH_MM = 71.12
 const val NECTAR_PHYSICAL_WIDTH_MM = 91.44
 const val APRILTAG_PHYSICAL_WIDTH_MM = 82.55 // 3.25 inches
@@ -439,42 +468,21 @@ fun teamClusterNames(team: TeamColor): Set<String> = when (team) {
 // HSV Ranges for BIOBUZZ (OpenCV hue H runs 0-180).
 // The bands are separated by DEAD BANDS so venue lighting can't bleed one
 // game piece into another:  red 0-12  |  pollen 14-35  |  flower 45-80.
-// Re-tune on-site with the "Vision Test OpMode" if detections misfire.
-val POLLEN_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(14.0, 100.0, 100.0),
-    Scalar(35.0, 255.0, 255.0)
-)
-val NECTAR_BLUE_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(100.0, 100.0, 100.0),
-    Scalar(140.0, 255.0, 255.0)
-)
+// Re-tune on-site with tools/hsv_calibrator.py if detections misfire.
+val POLLEN_HSV_BAND = HsvBand(Scalar(14.0, 100.0, 100.0), Scalar(35.0, 255.0, 255.0))
+val POLLEN_HSV_RANGE = POLLEN_HSV_BAND.toColorRange()
+val NECTAR_BLUE_HSV_BAND = HsvBand(Scalar(100.0, 100.0, 100.0), Scalar(140.0, 255.0, 255.0))
+val NECTAR_BLUE_HSV_RANGE = NECTAR_BLUE_HSV_BAND.toColorRange()
 // OpenCV hue wraps at 180, so true red sits near BOTH H=0 and H=180.
-// ColorRange cannot express a wrapping band, so red nectar needs a second
-// range + processor with the SAME "Nectar Red" label (see BallLocator /
-// VisionSystem) — downstream scoring/priority logic is unchanged.
-val NECTAR_RED_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(0.0, 100.0, 100.0),
-    Scalar(12.0, 255.0, 255.0)
-)
-val NECTAR_RED_WRAP_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(168.0, 100.0, 100.0),
-    Scalar(180.0, 255.0, 255.0)
-)
-val FLOWER_GREEN_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(45.0, 50.0, 50.0),
-    Scalar(80.0, 255.0, 255.0)
-)
+val NECTAR_RED_HSV_BAND = HsvBand(Scalar(0.0, 100.0, 100.0), Scalar(12.0, 255.0, 255.0))
+val NECTAR_RED_HSV_RANGE = NECTAR_RED_HSV_BAND.toColorRange()
+val NECTAR_RED_WRAP_HSV_BAND = HsvBand(Scalar(168.0, 100.0, 100.0), Scalar(180.0, 255.0, 255.0))
+val NECTAR_RED_WRAP_HSV_RANGE = NECTAR_RED_WRAP_HSV_BAND.toColorRange()
+val FLOWER_GREEN_HSV_BAND = HsvBand(Scalar(45.0, 50.0, 50.0), Scalar(80.0, 255.0, 255.0))
+val FLOWER_GREEN_HSV_RANGE = FLOWER_GREEN_HSV_BAND.toColorRange()
 // Robots: large dark shapes (black plastic, shadows). Loose V/S bounds catch most lighting.
-val ROBOT_DARK_HSV_RANGE = ColorRange(
-    ColorSpace.HSV,
-    Scalar(0.0, 0.0, 0.0),
-    Scalar(180.0, 120.0, 90.0)
-)
+val ROBOT_DARK_HSV_BAND = HsvBand(Scalar(0.0, 0.0, 0.0), Scalar(180.0, 120.0, 90.0))
+val ROBOT_DARK_HSV_RANGE = ROBOT_DARK_HSV_BAND.toColorRange()
 
 // Minimum contour area (px^2 at 640x480) for a blob to count as a robot, not noise.
 const val MIN_ROBOT_CONTOUR_AREA = 4000.0

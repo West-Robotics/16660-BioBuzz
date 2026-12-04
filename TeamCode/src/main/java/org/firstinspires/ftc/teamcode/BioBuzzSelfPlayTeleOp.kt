@@ -40,6 +40,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
     private lateinit var hive: HiveScoring
     private lateinit var ballLocator: BallLocator
     private lateinit var intake: Intake
+    private lateinit var pickupSensor: PickupCurrentSensor
     private lateinit var flywheel: FlyWheel
     private val world = WorldModel()
     private val planner = StrategicPlanner()
@@ -48,7 +49,8 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
     // ---- match state ----
     private var ballsHeld = 0
-    private var closeSinceNanos = 0L
+    private val terminalPickup = TerminalPickupController()
+    private val flowerPull = SelfPlayFlowerPull(reverseDurationNanos = 1_000_000_000L)
 
     // loader fire cycle (behavior-based: advances one tick at a time)
     private enum class FireState { IDLE, STROKING, WATCHING, RECOVERING }
@@ -60,13 +62,12 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
     private var commandedRpm = 0.0
     /** nanoTime when RECOVERING began (RECOVERING must never deadlock). */
     private var recoverySinceNanos = 0L
-    /** Planner target id already pulled this flower approach (one-shot latch). */
-    private var flowerPulledId = -1
     private var clockStartRuntime = -1.0
     private var lastDecision: PlannerDecision? = null
     private var lastLoggedDecision: PlannerDecision? = null
     private var lastDecisionNanos = 0L
     private var lastStateLogNanos = 0L
+    private var lastStallReset = false
 
     private fun toCm(inches: Double) = inches * 2.54
 
@@ -120,6 +121,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
         val aprilTagProcessor = AprilTagProcessor.Builder()
             .setDrawTagOutline(true)
+            .setNumThreads(1)
             .setDrawAxes(false)
             .build()
         val tagOverlay = TagInfoOverlay()
@@ -133,8 +135,11 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
             extraFrontProcessors = ballLocator.processors + frontFrames +
                 DetectorProcessor(hardwareMap.appContext),
         )
-        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId)
+        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId) { enabled ->
+            vision.setAprilTagsEnabled(enabled)
+        }
         intake = Intake()
+        pickupSensor = PickupCurrentSensor(intake)
         flywheel = FlyWheel()
         loader = Loader().also { it.home() }
         jamGuard = IntakeJamGuard(intake)
@@ -164,13 +169,15 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
         try {
             while (opModeIsActive()) {
                 NextMotor.motorEventLoop.poll()
+                flywheel.update()
+                if (gamepad1.back && !lastStallReset) flywheel.resetStall()
+                lastStallReset = gamepad1.back
                 val elapsed = runtime - clockStartRuntime
                 val remaining = (MATCH_TELEOP_SECONDS - elapsed).coerceAtLeast(0.0)
                 val now = System.nanoTime()
 
                 drive.updatePoseEstimate()
                 vision.updateRoadRunnerPose(drive.pose)
-                vision.periodic()
 
                 val pose = drive.pose
                 val px = toCm(pose.position.x)
@@ -209,6 +216,9 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 val deadman = gamepad1.left_trigger > 0.5
                 val tipping = tiltGuard?.isTipping() ?: false
                 if (!deadman || tipping) {
+                    hive.aprilTagEnabled = false
+                    terminalPickup.resetApproach()
+                    flowerPull.reset()
                     drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
                     intake.stop()
                     flywheel.stop()
@@ -231,6 +241,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                     continue
                 }
 
+                hive.aprilTagEnabled = decision.action == PlannerAction.GO_SCORE
                 execute(decision, px, py, h)
 
                 // ---- black box state @ BLACKBOX_STATE_LOG_HZ ----
@@ -244,12 +255,18 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                         "action" to decision.action.name, "targetId" to decision.targetId,
                         "flyL" to flywheel.measuredLeftRpm(),
                         "flyR" to flywheel.measuredRightRpm(),
+                        "flyLA" to flywheel.leftCurrentAmps(),
+                        "flyRA" to flywheel.rightCurrentAmps(),
+                        "flyStalled" to flywheel.stalled,
                         "batteryV" to batteryVolts(),
                         "tiltDeg" to (tiltGuard?.tiltDeg() ?: 0.0),
                     )
                     world.logToBlackBox()
                 }
 
+                if (flywheel.stalled) {
+                    telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
+                }
                 telemetry.addData("CLOCK", "%.0fs left".format(remaining))
                 telemetry.addData("PLAN", "%s — %s".format(decision.action.name, decision.rationale))
                 telemetry.addData("BALLS HELD", "$ballsHeld / $MAX_BALLS_HELD")
@@ -262,6 +279,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 telemetry.update()
             }
         } finally {
+            hive.aprilTagEnabled = false
             drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
             intake.stop()
             flywheel.stop()
@@ -281,35 +299,51 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
         val now = System.nanoTime()
         val hivePos = world.hive()
 
-        // One flower pull per approach: the latch clears as soon as the
-        // planner leaves USE_FLOWER (or targets a different flower).
-        if (d.action != PlannerAction.USE_FLOWER) flowerPulledId = -1
+        // Changing behavior cancels only the current approach, never the
+        // record of tracks that have already been counted.
+        if (d.action != PlannerAction.COLLECT_BALL) terminalPickup.resetApproach()
+        if (d.action != PlannerAction.USE_FLOWER) flowerPull.reset()
 
         when (d.action) {
             PlannerAction.COLLECT_BALL -> {
-                // Steer toward the REMEMBERED field position — works even when
-                // the ball is out of view (that's the memory advantage).
-                drive.setDrivePowers(steerTo(d.targetFieldXcm, d.targetFieldYcm, px, py, h))
-
-                val jam = jamGuard?.update(spinning = true)
-                if (jam == IntakeJamGuard.State.JAMMED) {
-                    BlackBox.log("record" to "jam", "state" to "JAMMED")
-                    // give the pickup a rest: stop intake until the guard resets
-                }
-
-                // Pickup confirmation: a live ball stuck at the intake for
-                // PICKUP_SETTLE_MS counts as collected (same rule as autonomous).
-                val live = ballLocator.nearestBall()
-                if (live != null && live.distanceCm <= PICKUP_CONFIRM_CM) {
-                    if (closeSinceNanos == 0L) {
-                        closeSinceNanos = now
-                    } else if ((now - closeSinceNanos) / 1e6 >= PICKUP_SETTLE_MS) {
-                        ballsHeld = (ballsHeld + 1).coerceAtMost(MAX_BALLS_HELD)
-                        closeSinceNanos = 0L
-                        BlackBox.event("ball_collected", "label" to live.label, "ballsHeld" to ballsHeld)
-                    }
+                val track = world.trackById(d.targetId)
+                if (track == null || !track.isChaseable(now)) {
+                    drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                    jamGuard?.update(spinning = false)
+                    terminalPickup.resetApproach()
                 } else {
-                    closeSinceNanos = 0L
+                    val jam = jamGuard?.update(spinning = true)
+                    if (jam == IntakeJamGuard.State.JAMMED) {
+                        BlackBox.log("record" to "jam", "state" to "JAMMED")
+                    }
+                    val bumped = pickupSensor.update(spinning = true)
+                    val terminal = terminalPickup.update(track, px, py, h, bumped, now)
+                    when {
+                        terminal.phase == TerminalPickupPhase.ABORTED -> {
+                            world.invalidateBall(track.id, terminal.reason)
+                            drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                            terminalPickup.resetApproach()
+                            BlackBox.event("terminal_aborted", "targetId" to track.id, "why" to terminal.reason)
+                        }
+                        terminal.pickupConfirmed -> {
+                            ballsHeld = (ballsHeld + 1).coerceAtMost(MAX_BALLS_HELD)
+                            world.removeBall(track.id)
+                            drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                            terminalPickup.resetApproach()
+                            BlackBox.event(
+                                "ball_collected", "targetId" to track.id,
+                                "label" to track.label, "how" to terminal.reason, "ballsHeld" to ballsHeld,
+                            )
+                        }
+                        else -> {
+                            val maxPower = if (terminal.phase == TerminalPickupPhase.BLIND) TERMINAL_BLIND_MAX_POWER else 0.6
+                            drive.setDrivePowers(steerTo(track.fieldXcm, track.fieldYcm, px, py, h, maxPower))
+                        }
+                    }
+                    telemetry.addData(
+                        "PICKUP ${track.id}",
+                        "%s | %.0fcm | sigma %.0fcm".format(terminal.phase.name, terminal.distanceCm, track.positionSigmaCm),
+                    )
                 }
             }
 
@@ -358,25 +392,33 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
 
             PlannerAction.USE_FLOWER -> {
                 val live = ballLocator.nearestFlower()
-                if (live != null && live.distanceCm <= FLOWER_APPROACH_CM + 5.0) {
-                    // In range: stop, pull ONCE (latched), then keep swallowing.
-                    // The pull routine may block briefly — it must stay SHORT,
-                    // because the deadman is only polled between ticks.
+                val inRange = live != null && live.distanceCm <= FLOWER_APPROACH_CM + 5.0
+                val pullEvent = flowerPull.update(d.targetId, inRange, now)
+                if (inRange || flowerPull.reversing) {
                     drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
-                    if (d.targetId != flowerPulledId) {
-                        flowerPulledId = d.targetId
-                        flowerPullRoutine(intake, loader)
-                        intake.spinUp(1.0) // swallow the released ball (setpoint persists)
+                } else {
+                    drive.setDrivePowers(steerTo(d.targetFieldXcm, d.targetFieldYcm, px, py, h))
+                }
+
+                when (pullEvent) {
+                    FlowerPullEvent.START_REVERSE -> {
+                        // One tick only: subsequent ticks advance the timer
+                        // without sleeping, so the deadman remains responsive.
+                        intake.spinUp(-1.0)
+                        NextMotor.motorEventLoop.poll()
+                    }
+                    FlowerPullEvent.COMPLETE -> {
+                        intake.spinUp(1.0) // swallow the released ball
                         ballsHeld = (ballsHeld + 1).coerceAtMost(MAX_BALLS_HELD)
                         BlackBox.event(
-                            "flower_pull", "distanceCm" to live.distanceCm,
+                            "flower_pull", "distanceCm" to live?.distanceCm,
                             "ballsHeld" to ballsHeld,
                         )
                     }
-                    // keep the jam watch on while swallowing at the flower
-                    jamGuard?.update(spinning = true)
-                } else {
-                    drive.setDrivePowers(steerTo(d.targetFieldXcm, d.targetFieldYcm, px, py, h))
+                    FlowerPullEvent.NONE -> {}
+                }
+                if (!flowerPull.reversing) {
+                    // Keep the jam watch on while approaching or swallowing.
                     jamGuard?.update(spinning = true)
                 }
             }

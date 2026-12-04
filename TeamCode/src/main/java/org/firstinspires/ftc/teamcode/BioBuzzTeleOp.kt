@@ -58,8 +58,8 @@ import kotlin.math.max
  *   (idle)                       flywheel stays PRIMED at FLYWHEEL_PRIME_RPM
  *                                (see globals.kt) so spin-up to a shot is quick.
  *
- * The DS preview shows the hive distance/angle live (TagInfoOverlay) and the
- * ball blobs; telemetry mirrors everything.
+ * D-pad Up toggles the full DS preview (hive, feature, and exact blob overlays).
+ * It starts paused to leave CPU/USB budget for camera processing.
  */
 @TeleOp(name = "BioBuzz TeleOp", group = "TeleOp")
 class BioBuzzTeleOp : LinearOpMode() {
@@ -80,6 +80,11 @@ class BioBuzzTeleOp : LinearOpMode() {
     // Y button swaps between main (vision-assist) driving and JJ raw-stick driving.
     private var useJjDrive = false
     private var lastJjToggleBtn = false
+    private var lastStallReset = false
+    private var lastPreviewToggle = false
+    private val anchorBudget = BoundedIntervention((ANCHOR_MAX_MS * 1e6).toLong())
+    private val poseHoldBudget = BoundedIntervention((TELEOP_HOLD_MAX_MS * 1e6).toLong())
+    private val interventionLockout = InterventionLockout()
 
     override fun runOpMode() {
         // ---- BOOT HARDWARE PROBE: degrade gracefully if anything's missing ----
@@ -104,6 +109,9 @@ class BioBuzzTeleOp : LinearOpMode() {
         var fieldCentric = TELEOP_FIELD_CENTRIC_DEFAULT
         var poseHold = TELEOP_POSE_HOLD_DEFAULT
         var stillPose: Pose2d? = null
+        // Anchor target (pose-hold during a push). Kept SEPARATE from stillPose so a
+        // stale anchor position can never recapture idle pose-hold after release.
+        var anchorPose: Pose2d? = null
         var lastLeftStickBtn = false
         var lastRightStickBtn = false
         val intake = Intake(hw.intakeMotor)
@@ -122,6 +130,7 @@ class BioBuzzTeleOp : LinearOpMode() {
         if (hw.vision) {
             val aprilTagProcessor = AprilTagProcessor.Builder()
                 .setDrawTagOutline(true)
+                .setNumThreads(1)
                 .setDrawAxes(false)
                 .build()
             tagOverlay = TagInfoOverlay()
@@ -135,7 +144,9 @@ class BioBuzzTeleOp : LinearOpMode() {
                 extraFrontProcessors = ballLocator.processors +
                     FrameGrabProcessor("FRONT") + nnDetector,
             )
-            hive = HiveScoring(aprilTagProcessor, vision!!.aprilTagCameraId)
+            hive = HiveScoring(aprilTagProcessor, vision!!.aprilTagCameraId) { enabled ->
+                vision.setAprilTagsEnabled(enabled)
+            }
         }
         val cfg = HiveScoringConfig
 
@@ -147,19 +158,31 @@ class BioBuzzTeleOp : LinearOpMode() {
         ShotPredictor.ensureLoaded(hardwareMap.appContext)
         val shadowWorld = WorldModel()
         val shadowPlanner = StrategicPlanner()
+        val terminalPickup = TerminalPickupController()
         val tiltGuard = TiltGuard(hardwareMap)
         var clockStart = -1.0
         var lastShadowNanos = 0L
         var lastLogNanos = 0L
+        val telemetryGate = RateGate(100_000_000L)
+        val cpuProfiler = ProcfsCpuProfiler(nativeHeapBytes = {
+            android.os.Debug.getNativeHeapAllocatedSize()
+        })
+        val cpuGate = RateGate(1_000_000_000L)
+        var cpuSnapshot: CpuSnapshot? = null
 
         // ---- INIT: pick your alliance before the match starts ----
         // D-pad LEFT = RED, D-pad RIGHT = BLUE. HiveScoring only ever targets
         // the selected alliance's hives, so this must match the match sheet.
         while (!isStarted && !isStopRequested) {
+            if (gamepad1.dpad_up && !lastPreviewToggle) {
+                vision?.let { v -> v.setPreviewEnabled(!v.previewEnabled()) }
+            }
+            lastPreviewToggle = gamepad1.dpad_up
             if (gamepad1.dpad_left) SELECTED_TEAM = TeamColor.RED
             else if (gamepad1.dpad_right) SELECTED_TEAM = TeamColor.BLUE
 
             telemetry.addLine("BioBuzz TeleOp: LB=capture assist  RB=shoot assist")
+            telemetry.addLine("D-pad UP: toggle full camera preview (off = maximum FPS)")
             telemetry.addData("Cameras", vision?.cameraMode ?: "NO CAMERAS — vision inactive")
             telemetry.addData("ALLIANCE", SELECTED_TEAM.name)
             telemetry.addLine("Select with D-pad: LEFT = RED, RIGHT = BLUE")
@@ -177,6 +200,9 @@ class BioBuzzTeleOp : LinearOpMode() {
 
         while (opModeIsActive()) {
             ControlFrame.tick()
+            flywheel.update()
+            if (gamepad1.back && !lastStallReset) flywheel.resetStall()
+            lastStallReset = gamepad1.back
             // ---- driver input ----
             var forward = (-gamepad1.left_stick_y).toDouble()
             var strafe = gamepad1.left_stick_x.toDouble()
@@ -192,11 +218,18 @@ class BioBuzzTeleOp : LinearOpMode() {
             // Drive scheme toggle: Y swaps between main (vision-assist) and JJ (raw stick) driving
             if (gamepad1.y && !lastJjToggleBtn) useJjDrive = !useJjDrive
             lastJjToggleBtn = gamepad1.y
+            if (gamepad1.dpad_up && !lastPreviewToggle) {
+                vision?.let { v -> v.setPreviewEnabled(!v.previewEnabled()) }
+            }
+            lastPreviewToggle = gamepad1.dpad_up
 
             // Raw stick snapshot for JJ scheme (bypasses all drive assists)
             val jjForward = forward
             val jjStrafe = strafe
             val jjTurn = turn
+            val rawDriverActive = abs(jjForward) >= TELEOP_INPUT_DEADZONE ||
+                abs(jjStrafe) >= TELEOP_INPUT_DEADZONE || abs(jjTurn) >= TELEOP_INPUT_DEADZONE
+            interventionLockout.update(rawDriverActive)
 
             if (fieldCentric && locator != null) {
                 // Rotate the driver's WORLD-frame stick intent into the robot
@@ -214,6 +247,15 @@ class BioBuzzTeleOp : LinearOpMode() {
             hive?.aprilTagEnabled = gamepad1.right_bumper
             val target = hive?.update()
             tagOverlay?.publish(target)
+            if (vision != null && ballLocator != null) {
+                val now = System.nanoTime()
+                val pose = locator?.pose
+                val px = pose?.position?.x?.times(2.54)
+                val py = pose?.position?.y?.times(2.54)
+                val heading = pose?.heading?.toDouble() ?: 0.0
+                shadowWorld.update(ballLocator.sightings(), px, py, heading, now)
+                shadowWorld.updateHive(target, px, py, heading, now)
+            }
 
             // ---- SHOOTING ALIGN ASSIST (hold RIGHT bumper) ----
             val alignAssist = gamepad1.right_bumper
@@ -246,7 +288,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                     else -> flywheel.stop()
                 }
             }
-            val readyToFire = flywheel.anyMotor && flywheel.isAtSpeed(shootingRpm)
+            val readyToFire = flywheel.anyMotor && !flywheel.stalled && flywheel.isAtSpeed(shootingRpm)
 
             // ---- intake: manual only — the LOADER meters balls during fire ----
             if (hw.intakeMotor) {
@@ -301,25 +343,56 @@ class BioBuzzTeleOp : LinearOpMode() {
 
             // ---- BALL CAPTURE ASSIST (hold LEFT bumper; needs vision) ----
             if (gamepad1.left_bumper && vision != null && ballLocator != null) {
-                val ball = ballLocator.nearestBall()
-                if (ball != null) {
-                    val strafeAssist = cfg.CAPTURE_BEARING_GAIN * ball.bearingDeg
-                    val approachAssist = cfg.CAPTURE_RANGE_GAIN *
-                        (ball.distanceCm - cfg.CAPTURE_APPROACH_CM)
+                val now = System.nanoTime()
+                val pose = locator?.pose
+                var assistDistanceCm: Double? = null
+                var assistBearingDeg = 0.0
+                var assistPowerCap = cfg.ASSIST_MAX_POWER
+                if (pose != null) {
+                    val px = pose.position.x * 2.54
+                    val py = pose.position.y * 2.54
+                    val heading = pose.heading.toDouble()
+                    val track = shadowWorld.chaseableBalls(now).minByOrNull { it.distanceTo(px, py) }
+                    if (track != null) {
+                        val terminal = terminalPickup.update(
+                            track, px, py, heading, currentBump = false,
+                            nowNanos = now, confirmationEnabled = false,
+                        )
+                        if (terminal.allowMotion) {
+                            assistDistanceCm = terminal.distanceCm
+                            assistBearingDeg = terminal.bearingDeg
+                            if (terminal.phase == TerminalPickupPhase.BLIND) assistPowerCap = TERMINAL_BLIND_MAX_POWER
+                        } else if (terminal.phase == TerminalPickupPhase.ABORTED) {
+                            shadowWorld.invalidateBall(track.id, terminal.reason)
+                            terminalPickup.resetApproach()
+                        }
+                    } else {
+                        terminalPickup.resetApproach()
+                    }
+                } else {
+                    val ball = ballLocator.nearestBall()
+                    if (ball != null) {
+                        assistDistanceCm = ball.distanceCm
+                        assistBearingDeg = ball.bearingDeg
+                    }
+                }
+                if (assistDistanceCm != null) {
+                    val strafeAssist = (cfg.CAPTURE_BEARING_GAIN * assistBearingDeg)
+                        .coerceIn(-assistPowerCap, assistPowerCap)
+                    val approachAssist = cfg.CAPTURE_RANGE_GAIN * (assistDistanceCm - cfg.CAPTURE_APPROACH_CM)
                     strafe = (strafe + strafeAssist).coerceIn(-1.0, 1.0)
-                    forward = (forward + approachAssist.coerceIn(-cfg.ASSIST_MAX_POWER, cfg.ASSIST_MAX_POWER))
+                    forward = (forward + approachAssist.coerceIn(-assistPowerCap, assistPowerCap))
                         .coerceIn(-1.0, 1.0)
                 }
+            } else {
+                terminalPickup.resetApproach()
             }
 
             // ---- TILT GUARD: cut drive power, not just warn (the legality ----
-            // review describes this reflex as "cuts power") ----
+            // review describes this reflex as "cuts power"). The zeroing is applied
+            // as the FINAL output gate (after anchor/assists/JJ), not here, so that
+            // no mode can reapply drive power while tipping.
             val tipping = tiltGuard.isTipping()
-            if (tipping) {
-                forward = 0.0
-                strafe = 0.0
-                turn = 0.0
-            }
 
             // ===== ANTI-RAMMING / PUSH-RESISTANCE =====
             // If the robot is being shoved (detected via velocity divergence),
@@ -327,12 +400,16 @@ class BioBuzzTeleOp : LinearOpMode() {
             // Also allow manual engage via RIGHT_BUMPER + LEFT_BUMPER combo.
             val pushed = locator?.isBeingPushed == true
             val manualAnchor = ANCHOR_ENGAGE_GAMEPAD && gamepad1.right_bumper && gamepad1.left_bumper
-            if (pushed || manualAnchor) {
+            val anchorRequested = !interventionLockout.tripped && (pushed || manualAnchor)
+            val anchorAllowed = anchorBudget.allowed(anchorRequested, System.nanoTime())
+            val anchorPaused = (pushed || manualAnchor) && !anchorAllowed
+            if (anchorPaused) interventionLockout.trip()
+            if (anchorAllowed) {
                 locator?.setAnchorManual(manualAnchor)
                 if (locator != null) {
-                    // Hold the pose at the moment push was detected (or now if manual)
-                    if (stillPose == null) stillPose = locator.pose
-                    val err = stillPose!!.minus(locator.pose)
+                    // Hold the pose at the moment push was detected (or now if manual).
+                    if (anchorPose == null) anchorPose = locator.pose
+                    val err = anchorPose!!.minus(locator.pose)
                     val hf = (ANCHOR_KP_POS * err.line.x)
                         .coerceIn(-ANCHOR_MAX_POWER, ANCHOR_MAX_POWER)
                     val hs = (ANCHOR_KP_POS * err.line.y)
@@ -346,31 +423,39 @@ class BioBuzzTeleOp : LinearOpMode() {
                 if (manualAnchor) locator?.setAnchorManual(true)
             } else {
                 locator?.setAnchorManual(false)
+                // Release the anchor target so a stale anchor position cannot
+                // recapture idle pose-hold on a later cycle.
+                anchorPose = null
             }
 
             // ===== ACTIVE DODGE (opponent avoidance) =====
             // Use WorldModel opponent tracks + vision to dodge incoming robots.
-            if (DODGE_ENABLED && !tipping && !pushed && shadowWorld != null) {
-                val opponents = shadowWorld.opponents()
+            if (DODGE_ENABLED && !tipping && !pushed) {
                 val now = System.nanoTime()
+                val opponents = shadowWorld.opponents().filter { it.ageSec(now) <= DODGE_LOOKAHEAD_SEC }
+                val pose = locator?.pose
                 for (opp in opponents) {
-                    val distCm = hypot(opp.fieldXcm, opp.fieldYcm)
-                    val bearingDeg = Math.toDegrees(atan2(opp.fieldYcm, opp.fieldXcm))
-                    // Emergency brake if opponent is RIGHT ON US
+                    val robotXcm = pose?.position?.x?.times(2.54) ?: 0.0
+                    val robotYcm = pose?.position?.y?.times(2.54) ?: 0.0
+                    val dx = opp.fieldXcm - robotXcm
+                    val dy = opp.fieldYcm - robotYcm
+                    val distCm = hypot(dx, dy)
+                    val bearingDeg = if (pose != null) {
+                        opp.relativeToRobot(robotXcm, robotYcm, pose.heading.toDouble()).second
+                    } else {
+                        Math.toDegrees(atan2(-dy, dx))
+                    }
                     if (distCm < DODGE_MIN_DIST_CM) {
                         forward = 0.0
                         strafe = 0.0
                         turn = 0.0
                         break
                     }
-                    // Dodge if opponent is close and approaching
                     if (distCm < DODGE_TRIGGER_DIST_CM) {
-                        // Check if opponent is moving toward us (negative radial velocity)
-                        val radialVel = (opp.fieldXcm * opp.velXcmPerSec + opp.fieldYcm * opp.velYcmPerSec) / max(distCm, 1.0)
+                        val radialVel = (dx * opp.velXcmPerSec + dy * opp.velYcmPerSec) / max(distCm, 1.0)
                         val timeToImpact = if (radialVel < -10.0) distCm / abs(radialVel) else Double.POSITIVE_INFINITY
                         if (timeToImpact < DODGE_LOOKAHEAD_SEC) {
-                            // Dodge perpendicular to bearing (strafe away + turn away)
-                            val dodgeDir = if (bearingDeg > 0) -1.0 else 1.0  // strafe opposite to bearing
+                            val dodgeDir = if (bearingDeg > 0) -1.0 else 1.0
                             strafe = (strafe + dodgeDir * DODGE_STRAFE_POWER).coerceIn(-1.0, 1.0)
                             turn = (turn + dodgeDir * DODGE_TURN_POWER).coerceIn(-1.0, 1.0)
                             break
@@ -383,10 +468,16 @@ class BioBuzzTeleOp : LinearOpMode() {
             // Detect when we're pinned (high commanded vel, near-zero measured vel,
             // opponent nearby). Execute: BACKUP -> ROTATE -> RETRY FORWARD.
             if (PIN_DETECTION_ENABLED && locator != null && !tipping) {
-                val commandedSpeed = hypot(forward, strafe)
+                val commandedVel = locator.lastCommandedVelocity
+                val commandedSpeed = if (commandedVel != null) {
+                    hypot(commandedVel.component1().x, commandedVel.component1().y)
+                } else {
+                    0.0
+                }
+                val pinCommandThreshold = 0.2 * DrivetrainSpec.driveFreeSpeedInPerSec
                 val measuredVel = locator.lastMeasuredVelocity
                 val measuredSpeed = if (measuredVel != null) hypot(measuredVel.component1().x, measuredVel.component1().y) else 0.0
-                val velRatio = if (commandedSpeed > 0.2) measuredSpeed / commandedSpeed else 1.0
+                val velRatio = if (commandedSpeed > pinCommandThreshold) measuredSpeed / commandedSpeed else 1.0
 
                 // Opponent nearby check
                 var opponentNear = false
@@ -397,7 +488,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                     }
                 }
 
-                val pinned = commandedSpeed > 0.2 && velRatio < PIN_VEL_RATIO_THRESHOLD && opponentNear
+                val pinned = commandedSpeed > pinCommandThreshold && velRatio < PIN_VEL_RATIO_THRESHOLD && opponentNear
                 val now = System.nanoTime()
 
                 if (pinned) {
@@ -417,9 +508,11 @@ class BioBuzzTeleOp : LinearOpMode() {
                 } else {
                     pinTimerNanos = 0L
                     if (escapePhase != EscapePhase.NONE) {
-                        // Reset if we're free
                         escapePhase = EscapePhase.NONE
                         escapeStartPose = null
+                    }
+                    if ((now - lastEscapeNanos) / 1e6 > ESCAPE_COOLDOWN_MS) {
+                        escapeAttempts = 0
                     }
                 }
 
@@ -464,52 +557,97 @@ class BioBuzzTeleOp : LinearOpMode() {
                 }
             }
 
+            val idleDriveInput = abs(forward) < TELEOP_INPUT_DEADZONE &&
+                abs(strafe) < TELEOP_INPUT_DEADZONE &&
+                abs(turn) < TELEOP_INPUT_DEADZONE
+            var poseHoldPaused = false
+            if (locator == null || !poseHold || useJjDrive || !idleDriveInput || interventionLockout.tripped) {
+                poseHoldBudget.allowed(false, System.nanoTime())
+            }
+
             // ---- drive ----
             if (useJjDrive) {
-                // JJ driving scheme: raw stick -> driveTeleOp, no assists
-                drivetrain?.driveTeleOp(jjForward, jjStrafe, jjTurn)
+                // JJ driving scheme: raw stick -> driveTeleOp, no assists.
+                // Store the actual output for next cycle's push comparison;
+                // raw mode still cannot drive while tipping.
+                val outForward = if (tipping) 0.0 else jjForward
+                val outStrafe = if (tipping) 0.0 else jjStrafe
+                val outTurn = if (tipping) 0.0 else jjTurn
+                locator?.lastCommandedVelocity =
+                    MecanumDrive.teleopCommandToVelocity(outForward, outStrafe, outTurn)
+                drivetrain?.driveTeleOp(outForward, outStrafe, outTurn)
             } else {
                 // ---- POSE HOLD: sticks released -> hold the last still pose ----
                 if (locator != null && poseHold) {
-                    val idleInput = abs(forward) < TELEOP_INPUT_DEADZONE &&
-                        abs(strafe) < TELEOP_INPUT_DEADZONE &&
-                        abs(turn) < TELEOP_INPUT_DEADZONE
-                    if (idleInput) {
+                    if (idleDriveInput) {
                         if (stillPose == null) stillPose = locator.pose
-                        // Body-frame twist back to the still pose (+x fwd, +y left, +angle CCW)
                         val err = stillPose!!.minus(locator.pose)
-                        val hf = (TELEOP_HOLD_POSITION_KP * err.line.x)
-                            .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
-                        val hs = (TELEOP_HOLD_POSITION_KP * err.line.y)
-                            .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
-                        val ht = (TELEOP_HOLD_HEADING_KP * Math.toDegrees(err.angle))
-                            .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
-                        forward = (forward + hf).coerceIn(-1.0, 1.0)
-                        strafe = (strafe + hs).coerceIn(-1.0, 1.0)
-                        turn = (turn + ht).coerceIn(-1.0, 1.0)
+                        val correctionNeeded = err.line.norm() > TELEOP_HOLD_POS_TOLERANCE_IN ||
+                            abs(Math.toDegrees(err.angle)) > TELEOP_HOLD_HEADING_TOLERANCE_DEG
+                        val holdAllowed = poseHoldBudget.allowed(
+                            correctionNeeded && !interventionLockout.tripped,
+                            System.nanoTime(),
+                        )
+                        if (holdAllowed) {
+                            val hf = (TELEOP_HOLD_POSITION_KP * err.line.x)
+                                .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
+                            val hs = (TELEOP_HOLD_POSITION_KP * err.line.y)
+                                .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
+                            val ht = (TELEOP_HOLD_HEADING_KP * Math.toDegrees(err.angle))
+                                .coerceIn(-TELEOP_HOLD_MAX_POWER, TELEOP_HOLD_MAX_POWER)
+                            forward = (forward + hf).coerceIn(-1.0, 1.0)
+                            strafe = (strafe + hs).coerceIn(-1.0, 1.0)
+                            turn = (turn + ht).coerceIn(-1.0, 1.0)
+                        }
+                        poseHoldPaused = correctionNeeded && !holdAllowed
+                        if (poseHoldPaused) interventionLockout.trip()
                     } else {
                         stillPose = null
                     }
                 }
-                drivetrain?.driveTeleOp(forward, strafe, turn)
+                // Tilt/dead safety is the last output gate. The next pose
+                // update compares fresh measured velocity with this actual
+                // output; re-evaluating push here would compare old motion
+                // with a brand-new stick command and create false positives.
+                val outForward = if (tipping) 0.0 else forward
+                val outStrafe = if (tipping) 0.0 else strafe
+                val outTurn = if (tipping) 0.0 else turn
+                locator?.lastCommandedVelocity =
+                    MecanumDrive.teleopCommandToVelocity(outForward, outStrafe, outTurn)
+                drivetrain?.driveTeleOp(outForward, outStrafe, outTurn)
             }
             vision?.periodic()
 
-            if (manualOnly) {
-                telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
-                telemetry.addLine("-> MANUAL ONLY mode")
-                telemetry.addData("Missing", hw.missingList.joinToString(", "))
+            val now = System.nanoTime()
+            if (cpuGate.tryAcquire(now)) {
+                cpuSnapshot = cpuProfiler.sample()
+                cpuSnapshot?.let { cpu ->
+                    BlackBox.log(
+                        "record" to "cpu",
+                        "processPercent" to cpu.processCpuPercent,
+                        "javaHeapMb" to cpu.javaHeapMb,
+                        "nativeHeapMb" to cpu.nativeHeapMb,
+                        "threads" to cpu.threads.take(8).map {
+                            mapOf("tid" to it.threadId, "name" to it.name, "percent" to it.cpuPercent)
+                        },
+                    )
+                }
             }
-            hive?.addTelemetry(telemetry, target)
+            val telemetryDue = telemetryGate.tryAcquire(now)
+            if (telemetryDue) {
+                if (manualOnly) {
+                    telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
+                    telemetry.addLine("-> MANUAL ONLY mode")
+                    telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                }
+                hive?.addTelemetry(telemetry, target)
+            }
 
             // ---- Black Box + SHADOW PLANNER (observes, never acts) ----
-            val now = System.nanoTime()
             if (vision != null && ballLocator != null &&
                 now - lastShadowNanos > 1_000_000_000L
             ) {
                 lastShadowNanos = now
-                shadowWorld.update(ballLocator.sightings(), null, null, 0.0, now)
-                shadowWorld.updateHive(target, null, null, 0.0, now)
                 val remaining = (MATCH_TELEOP_SECONDS - (runtime - clockStart)).coerceAtLeast(0.0)
                 // hypothetical: 1 ball held — reveals the AI's ball preference
                 // and endgame discipline without knowing our real payload.
@@ -518,8 +656,8 @@ class BioBuzzTeleOp : LinearOpMode() {
             }
             if (now - lastLogNanos > (1e9 / BLACKBOX_STATE_LOG_HZ).toLong()) {
                 lastLogNanos = now
-                BlackBox.event(
-                    "teleop",
+                BlackBox.log(
+                    "record" to "teleop",
                     "fwd" to forward, "strafe" to strafe, "turn" to turn,
                     "a" to gamepad1.a, "b" to gamepad1.b,
                     "rb" to gamepad1.right_bumper, "lb" to gamepad1.left_bumper,
@@ -528,60 +666,82 @@ class BioBuzzTeleOp : LinearOpMode() {
                     "shootingRpm" to shootingRpm, "atSpeed" to readyToFire,
                     "flyL" to flywheel.measuredLeftRpm(),
                     "flyR" to flywheel.measuredRightRpm(),
+                    "flyLA" to flywheel.leftCurrentAmps(),
+                    "flyRA" to flywheel.rightCurrentAmps(),
+                    "flyStalled" to flywheel.stalled,
                     "batteryV" to ShotPredictor.reportHardwareMapVolts(hardwareMap),
                     "tiltDeg" to tiltGuard.tiltDeg(),
                     "shots" to loader.strokeCount,
                 )
                 shadowWorld.logToBlackBox()
             }
-            if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
-            telemetry.addData("LOADER", "%d strokes fired".format(loader.strokeCount))
-
-            telemetry.addData(
-                "FLYWHEEL",
-                "cmd %.0f  L %.0f  R %.0f RPM  %s".format(
-                    shootingRpm,
-                    flywheel.measuredLeftRpm(),
-                    flywheel.measuredRightRpm(),
-                    if (readyToFire) "AT SPEED" else "spinning up",
-                ),
-            )
-            val ball = if (vision != null) ballLocator?.nearestBall() else null
-            if (ball != null) {
+            if (telemetryDue) {
+                if (flywheel.stalled) {
+                    telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
+                }
+                if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
+                if (anchorPaused) telemetry.addLine("ANCHOR PAUSED — release and move sticks to re-arm")
+                if (poseHoldPaused) telemetry.addLine("POSE HOLD PAUSED — release and move sticks to re-arm")
+                telemetry.addData("LOADER", "%d strokes fired".format(loader.strokeCount))
                 telemetry.addData(
-                    "BALL ${ball.label}",
-                    "%.1f cm, %.1f deg".format(ball.distanceCm, ball.bearingDeg),
-                )
-            } else if (!manualOnly) {
-                telemetry.addData("BALL", "none visible")
-            }
-            telemetry.addData(
-                "Assists",
-                if (manualOnly) "OFF (manual only)"
-                else if (alignAssist) "SHOOT"
-                else if (gamepad1.left_bumper) "CAPTURE" else "off",
-            )
-            if (locator != null) {
-                telemetry.addData(
-                    "Drive mode",
-                    if (useJjDrive) "JJ (raw stick) | Y toggles"
-                    else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".format(
-                        if (fieldCentric) "FIELD-CENTRIC" else "robot-centric",
-                        if (poseHold && stillPose != null) " [HOLDING]" else "",
-                        if (poseHold) "ON" else "OFF",
+                    "FLYWHEEL",
+                    "cmd %.0f  L %.0f  R %.0f RPM  %s".format(
+                        shootingRpm,
+                        flywheel.measuredLeftRpm(),
+                        flywheel.measuredRightRpm(),
+                        if (readyToFire) "AT SPEED" else "spinning up",
                     ),
                 )
+                val ball = if (vision != null) ballLocator?.nearestBall() else null
+                if (ball != null) {
+                    telemetry.addData(
+                        "BALL ${ball.label}",
+                        "%.1f cm, %.1f deg".format(ball.distanceCm, ball.bearingDeg),
+                    )
+                } else if (!manualOnly) {
+                    telemetry.addData("BALL", "none visible")
+                }
                 telemetry.addData(
-                    "Pose",
-                    "(%.2f, %.2f) %.1f deg | loc: %s".format(
-                        locator.pose.position.x, locator.pose.position.y,
-                        Math.toDegrees(locator.pose.heading.toDouble()),
-                        if (locator.usingDeadWheels) "dead wheels" else "drive motors",
-                    ),
+                    "Assists",
+                    if (manualOnly) "OFF (manual only)"
+                    else if (alignAssist) "SHOOT"
+                    else if (gamepad1.left_bumper) "CAPTURE" else "off",
                 )
+                if (locator != null) {
+                    telemetry.addData(
+                        "Drive mode",
+                        if (useJjDrive) "JJ (raw stick) | Y toggles"
+                        else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".format(
+                            if (fieldCentric) "FIELD-CENTRIC" else "robot-centric",
+                            if (poseHold && stillPose != null) " [HOLDING]" else "",
+                            if (poseHold) "ON" else "OFF",
+                        ),
+                    )
+                    telemetry.addData(
+                        "Pose",
+                        "(%.2f, %.2f) %.1f deg | loc: %s".format(
+                            locator.pose.position.x, locator.pose.position.y,
+                            Math.toDegrees(locator.pose.heading.toDouble()),
+                            if (locator.usingDeadWheels) "dead wheels" else "drive motors",
+                        ),
+                    )
+                }
+                cpuSnapshot?.let { cpu ->
+                    telemetry.addData(
+                        "CPU / heap MB",
+                        "%s | J %.0f N %s".format(
+                            formatCpuPercent(cpu.processCpuPercent),
+                            cpu.javaHeapMb,
+                            cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                        ),
+                    )
+                    cpu.threads.take(2).forEach { thread ->
+                        telemetry.addData("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
+                    }
+                }
+                vision?.addTelemetry(telemetry)
+                telemetry.update()
             }
-            vision?.addTelemetry(telemetry)
-            telemetry.update()
         }
 
         // ---- stop cleanly ----

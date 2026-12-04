@@ -63,6 +63,7 @@ class BioBuzzAutonomous : LinearOpMode() {
     private lateinit var clock: PhaseClock
     private lateinit var pickupSensor: PickupCurrentSensor
     private val world = WorldModel()
+    private val terminalPickup = TerminalPickupController()
 
     override fun runOpMode() {
         // ---- boot-time hardware probe: no full autonomy kit -> stay parked ----
@@ -89,6 +90,7 @@ class BioBuzzAutonomous : LinearOpMode() {
         // UP camera, ball blobs on the FRONT camera — no extra cameras).
         val aprilTagProcessor = AprilTagProcessor.Builder()
             .setDrawTagOutline(true)
+            .setNumThreads(1)
             .setDrawAxes(false)
             .setDrawCubeProjection(false)
             .build()
@@ -101,7 +103,9 @@ class BioBuzzAutonomous : LinearOpMode() {
             extraFrontProcessors = ballLocator.processors + FrameGrabProcessor("FRONT") +
                 DetectorProcessor(hardwareMap.appContext),
         )
-        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId)
+        hive = HiveScoring(aprilTagProcessor, vision.aprilTagCameraId) { enabled ->
+            vision.setAprilTagsEnabled(enabled)
+        }
         intake = Intake()
         flywheel = FlyWheel()
         loader = Loader().also { it.home() }
@@ -155,6 +159,7 @@ class BioBuzzAutonomous : LinearOpMode() {
         try {
             // ---- THE SCORE LOOP: keep cycling while a full cycle fits ----
             var cycle = 0
+            val inventory = HopperInventory() // physical hopper inventory, persists across cycles
             var totalScored = 0
             while (opModeIsActive()) {
                 cycle++
@@ -165,28 +170,36 @@ class BioBuzzAutonomous : LinearOpMode() {
                 telemetry.update()
 
                 // ---- PHASE 1: COLLECT (planner-driven, memory-backed) ----
+                hive.aprilTagEnabled = false
                 BlackBox.event("phase", "name" to "1-collect")
+                val maxToCollect = inventory.remainingCapacity()
                 val collected = collectBalls(
                     clock.deadlineNanos(
                         AUTONOMOUS_COLLECT_TIMEOUT_MS,
                         reserveSec = AUTONOMY_PARK_RESERVE_SEC + AUTONOMY_FIRE_RESERVE_SEC,
-                    )
+                    ),
+                    maxToCollect,
+                    inventory.held, // true held count for the planner
                 )
-                BlackBox.event("collect_done", "balls" to collected)
-                telemetry.addData("PHASE 1 done", "$collected / $MAX_BALLS_HELD balls")
+                inventory.addCollected(collected)
+                BlackBox.event("collect_done", "balls" to collected, "held" to inventory.held)
+                telemetry.addData("PHASE 1 done", "${inventory.held} / $MAX_BALLS_HELD balls")
 
                 // ---- PHASE 1b: FLOWER (optional; needs capacity AND time) ----
-                if (FLOWER_PULL_ENABLED && collected < MAX_BALLS_HELD &&
+                if (FLOWER_PULL_ENABLED && !inventory.isFull() &&
                     clock.fits(MIN_CYCLE_REMAINING_SEC + AUTONOMY_FIRE_RESERVE_SEC)
                 ) {
                     telemetry.addLine("PHASE 1b: flower pull")
                     BlackBox.event("phase", "name" to "1b-flower")
-                    useFlowerIfVisible(
+                    if (useFlowerIfVisible(
                         clock.deadlineNanos(
                             FLOWER_PULL_TIMEOUT_MS,
                             reserveSec = AUTONOMY_PARK_RESERVE_SEC + AUTONOMY_FIRE_RESERVE_SEC,
                         )
-                    )
+                    )) {
+                        inventory.addFlower()
+                        BlackBox.event("flower_done", "held" to inventory.held)
+                    }
                 }
 
                 // ---- PHASE 2: POLISH (first cycle only — one-time cleanup) ----
@@ -197,7 +210,8 @@ class BioBuzzAutonomous : LinearOpMode() {
                 }
 
                 // ---- PHASE 3 + 4: ALIGN + FIRE (only with balls to shoot) ----
-                if (collected > 0) {
+                if (!inventory.isEmpty()) {
+                    hive.aprilTagEnabled = true
                     telemetry.addLine("PHASE 3: hive alignment")
                     BlackBox.event("phase", "name" to "3-align")
                     flywheel.spinToRpm(
@@ -212,18 +226,24 @@ class BioBuzzAutonomous : LinearOpMode() {
                     )
 
                     if (aligned) {
-                        val fired = fireBalls(collected)
-                        totalScored += fired
+                        val result = fireBalls(inventory.held)
+                        inventory.eject(result.attempted)
+                        inventory.confirm(result.confirmed)
+                        totalScored = inventory.totalScored
                         BlackBox.event(
                             "cycle_done",
-                            "cycle" to cycle, "fired" to fired, "totalScored" to totalScored,
+                            "cycle" to cycle, "attempted" to result.attempted,
+                            "confirmed" to result.confirmed, "totalScored" to totalScored,
+                            "held" to inventory.held,
                         )
                     } else {
-                        BlackBox.event("fire_skipped", "reason" to "align failed")
-                        telemetry.addData("PHASE 4", "ALIGN FAILED - skipping fire (safe)")
+                        // Align failed: physical inventory is PRESERVED for the next cycle.
+                        BlackBox.event("fire_skipped", "reason" to "align failed", "held" to inventory.held)
+                        telemetry.addData("PHASE 4", "ALIGN FAILED - skipping fire (safe), ${inventory.held} balls held")
                         telemetry.update()
                     }
                     flywheel.stop()
+                    hive.aprilTagEnabled = false
                 } else if (!clock.fits(MIN_CYCLE_REMAINING_SEC)) {
                     // Nothing collected and no time for another try: park.
                     break
@@ -251,6 +271,7 @@ class BioBuzzAutonomous : LinearOpMode() {
             )
         } finally {
             // Always leave the robot safe, no matter where the phases exit.
+            hive.aprilTagEnabled = false
             drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
             intake.stop()
             flywheel.stop()
@@ -309,21 +330,43 @@ class BioBuzzAutonomous : LinearOpMode() {
      *      GO_SCORE / USE_FLOWER / PARK exit the phase early so the phase
      *      machine can act on the strategy immediately,
      *   3. dodge opponent robots sitting in the pursuit corridor,
-     *   4. pursue the track's FIELD position — dead-reckoned on the fused
-     *      pose when the ball has left the FOV — with a turn-toward-ball
-     *      term so wide bearings rotate the intake onto the ball,
-     *   5. confirm pickup by proximity-settle, then removeBall() so the
-     *      map never re-chases a collected ball,
+     *   4. pursue the track's filtered FIELD position through a bounded,
+     *      uncertainty-gated terminal approach with reduced blind speed,
+     *   5. confirm pickup by intake current or bounded contact dwell, then
+     *      removeBall() so the map never re-chases a collected ball,
      *   6. nothing worth doing (HOLD): sweep-search in place instead of the
      *      old blind forward creep.
      * Bounded by AUTONOMOUS_COLLECT_TIMEOUT_MS.
      */
-    private fun collectBalls(deadlineNanos: Long): Int {
+    /**
+     * PHASE 1 core: collection driven by this branch's own decision stack.
+     * Each loop:
+     *   1. report() fuses this frame's sightings into the WorldModel,
+     *   2. the StrategicPlanner picks the action. COLLECT_BALL commits to a
+     *      remembered TRACK — a challenger must win TARGET_SWITCH_CONFIRM_LOOPS
+     *      consecutive picks to unseat it, which kills target dithering;
+     *      GO_SCORE / USE_FLOWER / PARK exit the phase early so the phase
+     *      machine can act on the strategy immediately,
+     *   3. dodge opponent robots sitting in the pursuit corridor,
+     *   4. pursue the track's filtered FIELD position through a bounded,
+     *      uncertainty-gated terminal approach with reduced blind speed,
+     *   5. confirm pickup by intake current or bounded contact dwell, then
+     *      removeBall() so the map never re-chases a collected ball,
+     *   6. nothing worth doing (HOLD): sweep-search in place instead of the
+     *      old blind forward creep.
+     * Bounded by AUTONOMOUS_COLLECT_TIMEOUT_MS.
+     *
+     * @param maxToCollect remaining hopper capacity — collection stops here so
+     *                     the hopper is never over-filled.
+     * @param alreadyHeld  true physical inventory carried over from previous
+     *                     cycles; fed to the planner (as alreadyHeld + collected)
+     *                     so it reasons about the real held count.
+     */
+    private fun collectBalls(deadlineNanos: Long, maxToCollect: Int, alreadyHeld: Int): Int {
         var collected = 0
         var committedId: Int? = null
         var challengerId: Int? = null
         var challengerWins = 0
-        var closeSinceNanos = 0L
         var dodgeSign = 0        // latched dodge direction (+left / -right in RR strafe terms)
         var dodgeUntilNanos = 0L
         var blockedSinceNanos = 0L
@@ -332,7 +375,7 @@ class BioBuzzAutonomous : LinearOpMode() {
         // The jam guard OWNS the intake during collection (full speed, coughs
         // on jams, brakes hard when fully jammed) — a jam can no longer stall
         // the phase silently.
-        while (opModeIsActive() && collected < MAX_BALLS_HELD && System.nanoTime() < deadlineNanos) {
+        while (opModeIsActive() && collected < maxToCollect && System.nanoTime() < deadlineNanos) {
             NextMotor.motorEventLoop.poll()
             drive.updatePoseEstimate()
             vision.updateRoadRunnerPose(drive.pose)
@@ -356,7 +399,7 @@ class BioBuzzAutonomous : LinearOpMode() {
             val matchRemainingSec = clock.remainingSec()
 
             // ---- 2. planner decision ----
-            val decision = planner.decide(world, collected, matchRemainingSec, px, py)
+            val decision = planner.decide(world, alreadyHeld + collected, matchRemainingSec, px, py)
             when (decision.action) {
                 PlannerAction.GO_SCORE, PlannerAction.USE_FLOWER, PlannerAction.PARK -> {
                     // Leave collection to the phase machine (flower / align / fire / park).
@@ -379,6 +422,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                 if (current == null) {
                     committedId = decision.targetId
                     challengerId = null; challengerWins = 0
+                    terminalPickup.resetApproach()
                 } else if (decision.targetId != committedId) {
                     if (challengerId == decision.targetId) challengerWins++ else challengerWins = 1
                     challengerId = decision.targetId
@@ -389,6 +433,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                         )
                         committedId = decision.targetId
                         challengerId = null; challengerWins = 0
+                        terminalPickup.resetApproach()
                     }
                 } else {
                     challengerId = null; challengerWins = 0
@@ -396,17 +441,13 @@ class BioBuzzAutonomous : LinearOpMode() {
             }
 
             var target = committedId?.let { world.trackById(it) }
-            // Chase eligibility: fresh-enough sighting of a solid-enough blob.
-            if (target != null &&
-                (target.ageSec(now) > DEAD_RECKON_MAX_AGE_SEC || target.lastAreaPx < CHASE_MIN_CONTOUR_AREA_PX)
-            ) {
+            if (target != null && !target.isChaseable(now)) {
                 committedId = null
                 target = null
             }
 
             if (target == null) {
-                // ---- 6. nothing worth chasing: sweep-search in place ----
-                closeSinceNanos = 0L
+                terminalPickup.resetApproach()
                 dodgeSign = 0
                 telemetry.addData("COLLECT", "no target — sweep | ${world.summary()}")
                 telemetry.update()
@@ -429,7 +470,6 @@ class BioBuzzAutonomous : LinearOpMode() {
                     dodgeUntilNanos = now + (DODGE_LATCH_MS * 1e6).toLong()
                 }
                 if (blockedSinceNanos == 0L) blockedSinceNanos = now
-                closeSinceNanos = 0L
 
                 val givingUp = (now - blockedSinceNanos) / 1e6 >= BLOCKED_GIVEUP_MS
                 val stillLatched = now < dodgeUntilNanos
@@ -453,58 +493,56 @@ class BioBuzzAutonomous : LinearOpMode() {
                 blockedSinceNanos = 0L
             }
 
-            // ---- 4. pursue the track's field position (live or remembered) ----
-            val forward = (HiveScoringConfig.CAPTURE_RANGE_GAIN *
-                (distCm - HiveScoringConfig.CAPTURE_APPROACH_CM))
-                .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
-            val strafe = (-HiveScoringConfig.CAPTURE_BEARING_GAIN * bearingDeg)
-                .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
-            // Turn toward the ball while translating (RR: +turn CCW).
-            val turn = (-CAPTURE_TURN_GAIN * bearingDeg)
-                .coerceIn(-CAPTURE_TURN_MAX_POWER, CAPTURE_TURN_MAX_POWER)
-            drive.setDrivePowers(PoseVelocity2d(Vector2d(forward, strafe), turn))
-
-            val live = target.ageSec(now) <= WM_VISIBLE_FRESH_SEC
-            telemetry.addData(
-                "COLLECT $collected/$MAX_BALLS_HELD",
-                "%s %.0fcm %+.1fdeg %s".format(
-                    target.label, distCm, bearingDeg, if (live) "[live]" else "[memory]",
-                ),
-            )
-            telemetry.update()
-
-            // ---- 5. pickup confirmation: current bump (physical) or settle ----
-            val bumpPickup = bumped && distCm <= PICKUP_CONFIRM_CM * 1.5
-            val settled = if (distCm <= PICKUP_CONFIRM_CM) {
-                if (closeSinceNanos == 0L) {
-                    closeSinceNanos = now
-                    false
-                } else {
-                    (now - closeSinceNanos) / 1e6 >= PICKUP_SETTLE_MS
-                }
-            } else {
-                closeSinceNanos = 0L
-                false
+            // ---- 4. bounded live/predicted terminal approach ----
+            val terminal = terminalPickup.update(target, px, py, hdg, bumped, now)
+            if (terminal.phase == TerminalPickupPhase.ABORTED) {
+                world.invalidateBall(target.id, terminal.reason)
+                committedId = null
+                drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                BlackBox.event("terminal_aborted", "targetId" to target.id, "why" to terminal.reason)
+                telemetry.addData("COLLECT", "prediction rejected: ${terminal.reason}")
+                telemetry.update()
+                continue
             }
-
-            if (bumpPickup || settled) {
+            if (terminal.pickupConfirmed) {
                 collected++
                 world.removeBall(target.id)
                 committedId = null
-                closeSinceNanos = 0L
-                BlackBox.event(
-                    "pickup",
-                    "label" to target.label, "how" to if (bumpPickup) "current" else "settled",
-                )
-                telemetry.addData(
-                    "COLLECT pickup",
-                    "${target.label} (%s)".format(if (bumpPickup) "current bump" else "settled"),
-                )
+                terminalPickup.resetApproach()
+                drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+                BlackBox.event("pickup", "label" to target.label, "how" to terminal.reason)
+                telemetry.addData("COLLECT pickup", "${target.label} (${terminal.reason})")
                 telemetry.update()
+                continue
             }
+
+            val motionCap = if (terminal.phase == TerminalPickupPhase.BLIND) {
+                TERMINAL_BLIND_MAX_POWER
+            } else {
+                HiveScoringConfig.ASSIST_MAX_POWER
+            }
+            val forward = (HiveScoringConfig.CAPTURE_RANGE_GAIN *
+                (terminal.distanceCm - HiveScoringConfig.CAPTURE_APPROACH_CM))
+                .coerceIn(-motionCap, motionCap)
+            val strafe = (-HiveScoringConfig.CAPTURE_BEARING_GAIN * terminal.bearingDeg)
+                .coerceIn(-motionCap, motionCap)
+            val turnCap = minOf(CAPTURE_TURN_MAX_POWER, motionCap)
+            val turn = (-CAPTURE_TURN_GAIN * terminal.bearingDeg)
+                .coerceIn(-turnCap, turnCap)
+            drive.setDrivePowers(PoseVelocity2d(Vector2d(forward, strafe), turn))
+
+            telemetry.addData(
+                "COLLECT $collected/$MAX_BALLS_HELD",
+                "%s %.0fcm %+.1fdeg [%s] sigma %.0fcm".format(
+                    target.label, terminal.distanceCm, terminal.bearingDeg,
+                    terminal.phase.name, target.positionSigmaCm,
+                ),
+            )
+            telemetry.update()
         }
 
         drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, 0.0), 0.0))
+        terminalPickup.resetApproach()
         jamGuard.update(spinning = false) // zeroes the intake + resets the guard
         intake.stop()
         return collected
@@ -680,17 +718,44 @@ class BioBuzzAutonomous : LinearOpMode() {
      * PHASE 4 core: fire every held ball — one LOADER stroke per ball,
      * CONFIRMED by the flywheel RPM dip, wheels re-verified at speed between
      * balls (the intake does NOT run; the loader meters balls from the
-     * hopper). Bounded by the clock's fire reserve. Returns balls fired.
+     * hopper). Bounded by the clock's fire reserve.
+     *
+     * Never fires at max RPM on a vanished target: aborts safely (log +
+     * telemetry) when no valid aligned target is available at firing time.
+     * Returns loader-ejected [attempted] vs confirmed [confirmed] shots.
      */
-    private fun fireBalls(ballCount: Int): Int {
+    private data class FireResult(val attempted: Int, val confirmed: Int)
+
+    private fun fireBalls(ballCount: Int): FireResult {
         BlackBox.event("phase", "name" to "4-fire")
         val fireTarget = hive.update()
+        // Never blind-fire: if the target vanished after alignment (or we are
+        // not in the ALIGNED zone), abort before spinning up. With no target
+        // there is no distance to estimate RPM from, and shootingRpmFor(null)
+        // would fall back to FLYWHEEL_MOTOR_MAX_RPM — launching balls we can't
+        // account for.
+        if (fireTarget == null || hive.zoneOf(fireTarget) != ScoringZone.ALIGNED) {
+            BlackBox.event(
+                "fire_aborted",
+                "reason" to "no aligned target",
+                "target" to (fireTarget?.label ?: "null"),
+                "distanceCm" to fireTarget?.distanceCm,
+                "bearingDeg" to fireTarget?.bearingDeg,
+            )
+            telemetry.addData("PHASE 4", "ABORT FIRE — no valid aligned target")
+            telemetry.update()
+            return FireResult(0, 0)
+        }
         val rpm = ShotPredictor.adjustRpm(
             hive.shootingRpmFor(fireTarget),
-            fireTarget?.distanceCm ?: 0.0,
+            fireTarget.distanceCm,
             "auto",
         )
         flywheel.spinToRpm(rpm)
+        if (flywheel.stalled) {
+            BlackBox.event("fire_aborted", "reason" to "flywheel stalled", "side" to flywheel.stallSide)
+            return FireResult(0, 0)
+        }
         // "hiveCm" is required by tools/shooter_refit.py — without it
         // every autonomous shot is silently unusable for curve fitting.
         BlackBox.event("fire_start", "rpm" to rpm, "hiveCm" to fireTarget?.distanceCm)
@@ -699,8 +764,9 @@ class BioBuzzAutonomous : LinearOpMode() {
         // (the 6000 RPM motors spin up slowly) before feeding balls.
         val spinDeadline = System.nanoTime() +
             (clock.remainingSec().coerceAtMost(AUTONOMY_FIRE_RESERVE_SEC) * 1e9).toLong()
-        while (opModeIsActive() && !flywheel.isAtSpeed(rpm) && System.nanoTime() < spinDeadline) {
+        while (opModeIsActive() && !flywheel.stalled && !flywheel.isAtSpeed(rpm) && System.nanoTime() < spinDeadline) {
             NextMotor.motorEventLoop.poll()
+            flywheel.update()
             telemetry.addData("PHASE 4", "spinning up to %.0f RPM".format(rpm))
             telemetry.addData(
                 "Measured L/R",
@@ -709,24 +775,33 @@ class BioBuzzAutonomous : LinearOpMode() {
             telemetry.update()
         }
 
+        if (flywheel.stalled) {
+            BlackBox.event("fire_aborted", "reason" to "flywheel stalled", "side" to flywheel.stallSide)
+            telemetry.addData("PHASE 4", "ABORT FIRE — ${flywheel.stallSide} flywheel stalled")
+            telemetry.update()
+            return FireResult(0, 0)
+        }
         if (!flywheel.isAtSpeed(rpm)) {
             // Never feed balls into slow wheels: that's a weak shot
             // (and a possible stuck ball). Safe-skip instead.
             BlackBox.event("fire_aborted", "rpm" to rpm, "reason" to "wheels not at speed")
             telemetry.addData("PHASE 4", "SKIP FIRE — wheels never reached %.0f RPM".format(rpm))
             telemetry.update()
-            return 0
+            return FireResult(0, 0)
         }
 
         telemetry.addData("PHASE 4", "FIRING at %.0f RPM".format(rpm))
         telemetry.update()
         val detector = ShotDetector(flywheel)
-        var fired = 0
+        var attempted = 0
+        var confirmed = 0
         var stroking = false
         var armed = false
         val fireDeadline = System.nanoTime() +
             (clock.remainingSec().coerceAtMost(AUTONOMY_FIRE_RESERVE_SEC) * 1e9).toLong()
-        while (fired < ballCount && opModeIsActive() && System.nanoTime() < fireDeadline) {
+        while (attempted < ballCount && opModeIsActive() && !flywheel.stalled && System.nanoTime() < fireDeadline) {
+            flywheel.update()
+            if (flywheel.stalled) break
             when {
                 stroking && loader.busy -> report()
                 stroking && !armed -> {
@@ -734,12 +809,29 @@ class BioBuzzAutonomous : LinearOpMode() {
                     armed = true
                 }
                 armed -> when (detector.update()) {
-                    ShotDetector.State.CONFIRMED, ShotDetector.State.MISSED -> {
-                        fired++
+                    ShotDetector.State.CONFIRMED -> {
+                        attempted++
+                        confirmed++
                         stroking = false
                         armed = false
                         loader.retract()
                         // let the wheels recover before the next ball
+                        val recoverBy = System.nanoTime() +
+                            (SHOT_RECOVERY_TIMEOUT_MS * 1e6).toLong()
+                        while (opModeIsActive() && !flywheel.isAtSpeed(rpm) &&
+                            System.nanoTime() < recoverBy
+                        ) {
+                            report()
+                        }
+                    }
+                    ShotDetector.State.MISSED -> {
+                        // Ball left the loader but the RPM dip says it did not
+                        // score: count the attempt (inventory drops), but do NOT
+                        // count it as scored.
+                        attempted++
+                        stroking = false
+                        armed = false
+                        loader.retract()
                         val recoverBy = System.nanoTime() +
                             (SHOT_RECOVERY_TIMEOUT_MS * 1e6).toLong()
                         while (opModeIsActive() && !flywheel.isAtSpeed(rpm) &&
@@ -758,13 +850,15 @@ class BioBuzzAutonomous : LinearOpMode() {
                 else -> report()
             }
         }
-        BlackBox.event("fire_done", "rpm" to rpm, "fired" to fired, "attempted" to ballCount)
-        return fired
+        BlackBox.event("fire_done", "rpm" to rpm, "attempted" to attempted, "confirmed" to confirmed,
+            "requested" to ballCount)
+        return FireResult(attempted, confirmed)
     }
 
     /** Combined telemetry: hive range/angle, RR (fused) pose, vision health. */
     private fun report(target: HiveTarget? = null) {
         NextMotor.motorEventLoop.poll()
+        flywheel.update()
         val t = target ?: hive.update()
         tagOverlay.publish(t)
         hive.addTelemetry(telemetry, t)

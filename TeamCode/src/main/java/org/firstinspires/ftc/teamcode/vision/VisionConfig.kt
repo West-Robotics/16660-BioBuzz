@@ -1,6 +1,10 @@
 package org.firstinspires.ftc.teamcode.vision
 
 import com.acmerobotics.dashboard.config.Config
+import org.firstinspires.ftc.teamcode.C270_FOCAL_LENGTH_PIXELS
+import org.firstinspires.ftc.teamcode.GROUND_CAM_TILT_FROM_VERTICAL_DEG
+import org.firstinspires.ftc.teamcode.GROUND_CAM_WIDTH
+import org.firstinspires.ftc.vision.VisionPortal
 
 // ============================================================================
 // SECTION 1: Immutable snapshot types shared across the vision pipeline
@@ -216,6 +220,9 @@ object VisionTuning {
     const val GUIDANCE_RATE_LIMIT = 0.05       // max power change per loop (accel limiting)
 
     // ---------- Camera stream ----------
+    // EasyOpenCV otherwise defaults to uncompressed YUY2 and warns that the
+    // camera is capped below its MJPEG rate. Keep resolution; compress transport.
+    val CAMERA_STREAM_FORMAT = VisionPortal.StreamFormat.MJPEG
     // UP camera at 800x448: more pixels = more AprilTag range, and LK with ~60
     // features still fits the 30 fps budget. (C270 supports 640x480, 800x448
     // and 1280x720.) FRONT stays at 640x480 where the blob locators' focal
@@ -224,11 +231,9 @@ object VisionTuning {
     const val UP_CAM_HEIGHT = 448
     const val FRONT_CAM_WIDTH = 640
     const val FRONT_CAM_HEIGHT = 480
-    // Full-rate tracking (process EVERY frame): small inter-frame displacements
-    // keep Lucas-Kanade locked on its features. Two 640x480 pipelines with ~60
-    // features each fit the control hub budget at 30 fps; if the FPS telemetry
-    // sags, raise this to 2 (~15 Hz) — tracking tolerates it, it just
-    // reacquires more often.
+    // Full-rate tracking while localization is enabled. Match OpModes gate the
+    // whole flow/RANSAC pipeline on actual guidance/fusion use instead of paying
+    // for it continuously. Keep 1 to preserve tracking quality when requested.
     const val PROCESS_EVERY_NTH_FRAME = 1
     const val DEBUG_OVERLAY = true            // draw tracked features / RANSAC classes
 
@@ -265,7 +270,7 @@ object VisionTuning {
 
 /** Pinhole camera intrinsics in pixels at the configured resolution. */
 data class CameraIntrinsics(
-    /** MEASURE: horizontal focal length (pixels). C270 @640x480 is ~543 px (see globals). */
+    /** Nominal horizontal focal length from the C270 specification; check against a measured target. */
     val focalLengthPx: Double,
     /** MEASURE: optical center x (pixels); approx width/2 if not calibrated. */
     val centerX: Double,
@@ -338,27 +343,16 @@ data class CameraCalibration(
 )
 
 /**
- * Default calibration values. EVERY field is a MEASURE value — these defaults
- * are sane starting points (C270-class webcam, ~2.9 m ceiling) and must be
- * replaced with measured values for real accuracy.
+ * Default calibration values combine nominal C270 optics with the physical mount.
+ * Check MEASURE values against the real robot before relying on centimeter accuracy.
  */
 object VisionConfig {
 
-    /**
-     * UP camera — angled upward at the ceiling (rafters, trusses, lights).
-     *
-     * Realistically this camera will NOT be pointed straight up, so it views
-     * features at varying depths. Therefore, by default it contributes
-     * HEADING ONLY (image rotation is depth-free and exact under yaw); its
-     * translation trust is 0.0. If your mounting happens to be nearly
-     * perpendicular to a planar ceiling, calibrate sceneDistanceCm via Test 3
-     * and raise translationTrust.
-     */
+    /** UP/high camera — physically upright, facing forward at field structures. */
     val UP_CAMERA = CameraCalibration(
         cameraId = CameraId.UP,
         intrinsics = CameraIntrinsics(
-            // MEASURE: C270-class webcam at 800x448 (543 px focal @640 width scaled).
-            focalLengthPx = 679.0,
+            focalLengthPx = C270_FOCAL_LENGTH_PIXELS * VisionTuning.UP_CAM_WIDTH / GROUND_CAM_WIDTH,
             centerX = VisionTuning.UP_CAM_WIDTH / 2.0,
             centerY = VisionTuning.UP_CAM_HEIGHT / 2.0,
         ),
@@ -366,33 +360,26 @@ object VisionConfig {
             positionXcm = 0.0,          // MEASURE
             positionYcm = 0.0,          // MEASURE
             positionZcm = 40.0,         // MEASURE: camera height above floor
-            yawDeg = 0.0,               // MEASURE
-            pitchDeg = 55.0,            // MEASURE: angled up at rafters (NOT straight up)
-            rollDeg = 0.0,              // MEASURE
-            // MEASURE (Test 3): ceiling rafters move opposite to robot motion.
-            imageToRobotYawDeg = 90.0,  // starting guess; calibrate on the robot
-            // Only meaningful while translationTrust > 0 (see CameraExtrinsics docs).
-            sceneDistanceCm = 250.0,    // MEASURE + TUNE (Test 3): effective scale depth
-            headingSign = -1.0,         // MEASURE (Test 2): scene rotates opposite to yaw
-            translationTrust = 0.0,     // angled mount: depth varies across features
-            headingTrust = 1.0,         // rotation is depth-free — full trust
+            yawDeg = 0.0,               // upright and facing robot-forward
+            pitchDeg = 0.0,
+            rollDeg = 0.0,
+            imageToRobotYawDeg = 0.0,   // MEASURE (Visual Localization Test 3)
+            sceneDistanceCm = 150.0,    // MEASURE + TUNE: typical forward structure distance
+            headingSign = -1.0,         // MEASURE (Test 2)
+            translationTrust = 1.0,
+            headingTrust = 1.0,
         ),
     )
 
     /**
-     * FRONT camera — low, facing forward at field walls/posts/structures.
-     *
-     * Carries the translation channel by default: walls are closer and more
-     * fronto-parallel than the angled ceiling view, and the geometry of low
-     * structures (posts, wall bases, corners) makes pixel motion a more stable
-     * scale reference. Note wall distance still varies as the robot moves —
-     * calibrate sceneDistanceCm at your typical working distance (Test 3) and
-     * lower translationTrust if the venue has poor wall geometry.
+     * FRONT/ground camera — upside down, 25° from vertical toward robot-forward.
+     * The angled floor view has no single translation depth, so it contributes
+     * heading only until a separate calibrated floor-odometry model exists.
      */
     val FRONT_CAMERA = CameraCalibration(
         cameraId = CameraId.FRONT,
         intrinsics = CameraIntrinsics(
-            focalLengthPx = 543.0,      // MEASURE
+            focalLengthPx = C270_FOCAL_LENGTH_PIXELS,
             centerX = VisionTuning.FRONT_CAM_WIDTH / 2.0,
             centerY = VisionTuning.FRONT_CAM_HEIGHT / 2.0,
         ),
@@ -400,14 +387,14 @@ object VisionConfig {
             positionXcm = 15.0,         // MEASURE
             positionYcm = 0.0,          // MEASURE
             positionZcm = 20.0,         // MEASURE
-            yawDeg = 0.0,               // MEASURE: facing forward
-            pitchDeg = 0.0,             // MEASURE
-            rollDeg = 0.0,              // MEASURE
-            imageToRobotYawDeg = 0.0,   // MEASURE (Test 3): wall moves backward when we go forward
-            sceneDistanceCm = 150.0,    // MEASURE + TUNE (Test 3): typical robot-to-wall distance
+            yawDeg = 0.0,               // MEASURE: optical axis tilted toward robot-forward
+            pitchDeg = -(90.0 - GROUND_CAM_TILT_FROM_VERTICAL_DEG),
+            rollDeg = 180.0,            // physically mounted upside down
+            imageToRobotYawDeg = 0.0,   // unused while translationTrust is zero
+            sceneDistanceCm = 30.0,     // unused while translationTrust is zero
             headingSign = -1.0,         // MEASURE (Test 2)
-            translationTrust = 1.0,     // front camera carries translation
-            headingTrust = 1.0,         // and also contributes heading
+            translationTrust = 0.0,     // angled floor depth varies across the image
+            headingTrust = 1.0,
         ),
     )
 
