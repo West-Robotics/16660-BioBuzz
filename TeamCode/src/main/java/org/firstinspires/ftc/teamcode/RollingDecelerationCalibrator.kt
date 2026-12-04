@@ -140,7 +140,7 @@ internal class RollingDecelerationCalibrator {
         }
         val r2 = if (meanSquared > 1e-6) 1.0 - residual / meanSquared else 0.0
         if (deceleration !in 5.0..300.0 || r2 < 0.70 || intercept <= 0.0 || intercept + slope * pathDistance < 0.0) {
-            status = "poor deceleration fit (R²=%.2f); use a smooth straight roll with no intake/robot contact".format(r2)
+            status = "poor deceleration fit (R²=%.2f); use a smooth straight roll with no intake/robot contact".fmt(r2)
             return null
         }
         return Result(deceleration, r2, pathDistance, durationSec, samples.size)

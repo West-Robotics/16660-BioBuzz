@@ -184,23 +184,23 @@ object DrivetrainSpec {
 
     /** Everything the setup bench prints, as telemetry-ready pairs. */
     fun summary(): List<Pair<String, String>> = listOf(
-        "ticks / wheel rev" to "%.1f (spec: CPR %.0f x ratio %.2f)".format(
+        "ticks / wheel rev" to "%.1f (spec: CPR %.0f x ratio %.2f)".fmt(
             driveTicksPerWheelRev, DRIVE_MOTOR_CPR, DRIVE_GEAR_RATIO,
         ),
-        "travel / tick" to "%.5f cm (%.5f in)".format(driveCmPerTick, rrInPerTick),
-        "RR inPerTick" to "%.6f".format(rrInPerTick),
-        "RR lateralInPerTick" to "%.6f".format(rrLateralInPerTick),
-        "RR trackWidthTicks" to "%.1f (track %.1f cm)".format(rrTrackWidthTicks, TRACK_WIDTH_CM),
-        "turn radius" to "%.1f cm (wheelbase %.1f, track %.1f)".format(
+        "travel / tick" to "%.5f cm (%.5f in)".fmt(driveCmPerTick, rrInPerTick),
+        "RR inPerTick" to "%.6f".fmt(rrInPerTick),
+        "RR lateralInPerTick" to "%.6f".fmt(rrLateralInPerTick),
+        "RR trackWidthTicks" to "%.1f (track %.1f cm)".fmt(rrTrackWidthTicks, TRACK_WIDTH_CM),
+        "turn radius" to "%.1f cm (wheelbase %.1f, track %.1f)".fmt(
             turnRadiusCm(), WHEELBASE_CM, TRACK_WIDTH_CM,
         ),
-        "dead wheel in/tick" to "%.6f (d=%.2fcm, %.0f ticks/rev)".format(
+        "dead wheel in/tick" to "%.6f (d=%.2fcm, %.0f ticks/rev)".fmt(
             deadWheelInPerTick, DEAD_WHEEL_DIAMETER_CM, DEAD_WHEEL_TICKS_PER_REV,
         ),
-        "par0" to "(%.1f, %.1f) cm%s".format(PAR0_X_CM, PAR0_Y_CM, if (PAR0_REVERSED) " [REV]" else ""),
-        "par1" to "(%.1f, %.1f) cm%s".format(PAR1_X_CM, PAR1_Y_CM, if (PAR1_REVERSED) " [REV]" else ""),
-        "perp" to "(%.1f, %.1f) cm%s".format(PERP_X_CM, PERP_Y_CM, if (PERP_REVERSED) " [REV]" else ""),
-        "50 cm straight-line" to "= %d ticks (tape-measure this!)".format(cmToWheelTicks(50.0)),
-        "90 deg spin" to "= %.1f wheel rad/side".format(turnToWheelRad(90.0)),
+        "par0" to "(%.1f, %.1f) cm%s".fmt(PAR0_X_CM, PAR0_Y_CM, if (PAR0_REVERSED) " [REV]" else ""),
+        "par1" to "(%.1f, %.1f) cm%s".fmt(PAR1_X_CM, PAR1_Y_CM, if (PAR1_REVERSED) " [REV]" else ""),
+        "perp" to "(%.1f, %.1f) cm%s".fmt(PERP_X_CM, PERP_Y_CM, if (PERP_REVERSED) " [REV]" else ""),
+        "50 cm straight-line" to "= %d ticks (tape-measure this!)".fmt(cmToWheelTicks(50.0)),
+        "90 deg spin" to "= %.1f wheel rad/side".fmt(turnToWheelRad(90.0)),
     )
 }

@@ -166,7 +166,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                 NextMotor.motorEventLoop.poll()
                 BlackBox.event("cycle_start", "cycle" to cycle, "remainingSec" to clock.remainingSec())
                 telemetry.addData("AUTO CYCLE", cycle)
-                telemetry.addData("Clock", "%.1fs left".format(clock.remainingSec()))
+                telemetry.addData("Clock", "%.1fs left".fmt(clock.remainingSec()))
                 telemetry.update()
 
                 // ---- PHASE 1: COLLECT (planner-driven, memory-backed) ----
@@ -253,7 +253,7 @@ class BioBuzzAutonomous : LinearOpMode() {
             }
 
             // ---- PHASE 5: PARK (time reserved by the clock; always runs) ----
-            telemetry.addData("PHASE 5", "park (%.0fs left)".format(clock.remainingSec()))
+            telemetry.addData("PHASE 5", "park (%.0fs left)".fmt(clock.remainingSec()))
             telemetry.update()
             BlackBox.event("phase", "name" to "5-park")
             // Back off ALONG THE ROBOT'S OWN HEADING (the old -X world move
@@ -483,7 +483,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                 }
                 telemetry.addData(
                     "COLLECT dodge",
-                    "robot %.0fcm %+.0fdeg".format(blocker.distanceCm, blocker.bearingDeg),
+                    "robot %.0fcm %+.0fdeg".fmt(blocker.distanceCm, blocker.bearingDeg),
                 )
                 telemetry.update()
                 drive.setDrivePowers(PoseVelocity2d(Vector2d(0.0, dodgeSign * AVOID_ROBOT_STRAFE), 0.0))
@@ -533,7 +533,7 @@ class BioBuzzAutonomous : LinearOpMode() {
 
             telemetry.addData(
                 "COLLECT $collected/$MAX_BALLS_HELD",
-                "%s %.0fcm %+.1fdeg [%s] sigma %.0fcm".format(
+                "%s %.0fcm %+.1fdeg [%s] sigma %.0fcm".fmt(
                     target.label, terminal.distanceCm, terminal.bearingDeg,
                     terminal.phase.name, target.positionSigmaCm,
                 ),
@@ -623,7 +623,7 @@ class BioBuzzAutonomous : LinearOpMode() {
 
             telemetry.addData(
                 "FLOWER",
-                "%.0fcm %+.1fdeg %s".format(distCm, bearingDeg, if (liveNow) "[live]" else "[memory]"),
+                "%.0fcm %+.1fdeg %s".fmt(distCm, bearingDeg, if (liveNow) "[live]" else "[memory]"),
             )
             telemetry.update()
 
@@ -690,7 +690,7 @@ class BioBuzzAutonomous : LinearOpMode() {
                         .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
                     val turn = (-HiveScoringConfig.BEARING_GAIN * wrapped)
                         .coerceIn(-HiveScoringConfig.ASSIST_MAX_POWER, HiveScoringConfig.ASSIST_MAX_POWER)
-                    telemetry.addData("ALIGN", "tag lost — hive memory %.0fcm %+.0fdeg".format(distCm, wrapped))
+                    telemetry.addData("ALIGN", "tag lost — hive memory %.0fcm %+.0fdeg".fmt(distCm, wrapped))
                     telemetry.update()
                     drive.setDrivePowers(PoseVelocity2d(Vector2d(forward, 0.0), turn))
                 } else {
@@ -767,10 +767,10 @@ class BioBuzzAutonomous : LinearOpMode() {
         while (opModeIsActive() && !flywheel.stalled && !flywheel.isAtSpeed(rpm) && System.nanoTime() < spinDeadline) {
             NextMotor.motorEventLoop.poll()
             flywheel.update()
-            telemetry.addData("PHASE 4", "spinning up to %.0f RPM".format(rpm))
+            telemetry.addData("PHASE 4", "spinning up to %.0f RPM".fmt(rpm))
             telemetry.addData(
                 "Measured L/R",
-                "%.0f / %.0f RPM".format(flywheel.measuredLeftRpm(), flywheel.measuredRightRpm()),
+                "%.0f / %.0f RPM".fmt(flywheel.measuredLeftRpm(), flywheel.measuredRightRpm()),
             )
             telemetry.update()
         }
@@ -785,12 +785,12 @@ class BioBuzzAutonomous : LinearOpMode() {
             // Never feed balls into slow wheels: that's a weak shot
             // (and a possible stuck ball). Safe-skip instead.
             BlackBox.event("fire_aborted", "rpm" to rpm, "reason" to "wheels not at speed")
-            telemetry.addData("PHASE 4", "SKIP FIRE — wheels never reached %.0f RPM".format(rpm))
+            telemetry.addData("PHASE 4", "SKIP FIRE — wheels never reached %.0f RPM".fmt(rpm))
             telemetry.update()
             return FireResult(0, 0)
         }
 
-        telemetry.addData("PHASE 4", "FIRING at %.0f RPM".format(rpm))
+        telemetry.addData("PHASE 4", "FIRING at %.0f RPM".fmt(rpm))
         telemetry.update()
         val detector = ShotDetector(flywheel)
         var attempted = 0
@@ -882,7 +882,7 @@ class BioBuzzAutonomous : LinearOpMode() {
 
         telemetry.addData(
             "RR/FUSED pose",
-            "(%.2f, %.2f) %.1f deg".format(p.position.x, p.position.y, Math.toDegrees(hdg)),
+            "(%.2f, %.2f) %.1f deg".fmt(p.position.x, p.position.y, Math.toDegrees(hdg)),
         )
         NeuralReferee.addTelemetry(telemetry)
         vision.addTelemetry(telemetry)

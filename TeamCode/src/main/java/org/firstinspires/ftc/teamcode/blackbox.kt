@@ -293,7 +293,7 @@ class FrameGrabProcessor(private val camera: String) : VisionProcessor, AutoClos
                 copy.release()
                 return null
             }
-            pending = Capture(copy, dir, "frame_%06d.jpg".format(++frameCount), captureTimeNanos)
+            pending = Capture(copy, dir, "frame_%06d.jpg".fmt(++frameCount), captureTimeNanos)
             rateGate.markAccepted(captureTimeNanos)
             queueLock.notifyAll()
         }
