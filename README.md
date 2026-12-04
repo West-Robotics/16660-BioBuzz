@@ -1212,6 +1212,10 @@ readable text instead of killing the OpMode, and emits a `format_error` Black
 Box event with the same diagnostic data. If this appears in telemetry or a log,
 use the displayed format string to locate the underlying bad conversion.
 
+`FormatStringAuditTest` also scans every production `.fmt`, `safeFormat`, and
+`String.format` literal and validates it with Java's actual `Formatter`, failing
+with the exact file, line, and conversion before code reaches the robot.
+
 **UP CAM fps** and **FRONT CAM fps** in telemetry report the complete portal
 rate, not a localization-only rate. **Neural Net Test** also reports HSV
 processing milliseconds, neural-worker inference time, and dropped worker frames.
