@@ -19,9 +19,7 @@ class FormatStringAuditTest {
 
     @Test
     fun `all production format literals are valid`() {
-        val root = listOf(File("TeamCode/src/main/java"), File("src/main/java"))
-            .firstOrNull { it.isDirectory }
-            ?: error("Could not locate TeamCode/src/main/java from ${File(".").absolutePath}")
+        val root = sourceRoot()
         val literals = mutableListOf<Literal>()
         root.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
             file.readLines().forEachIndexed { index, line ->
@@ -52,6 +50,26 @@ class FormatStringAuditTest {
         assertTrue(error!!.contains("UnknownFormatConversionException"))
         assertTrue(error.contains("Conversion = '|'"))
     }
+
+    @Test
+    fun `production telemetry always uses literal-safe addText`() {
+        val root = sourceRoot()
+        val offenders = root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" && it.name != "TelemetryText.kt" }
+            .flatMap { file ->
+                file.readLines().mapIndexedNotNull { index, line ->
+                    if (line.contains(".addData(")) "${file.relativeTo(root)}:${index + 1}" else null
+                }
+            }.toList()
+        assertTrue(
+            "Direct addData calls can format a String twice:\n${offenders.joinToString("\n")}",
+            offenders.isEmpty(),
+        )
+    }
+
+    private fun sourceRoot(): File = listOf(File("TeamCode/src/main/java"), File("src/main/java"))
+        .firstOrNull { it.isDirectory }
+        ?: error("Could not locate TeamCode/src/main/java from ${File(".").absolutePath}")
 
     private fun validateFormat(format: String): String? {
         val args = mutableListOf<Any?>()

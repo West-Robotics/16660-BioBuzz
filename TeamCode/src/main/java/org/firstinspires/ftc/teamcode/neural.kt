@@ -329,8 +329,8 @@ object NeuralReferee {
 
     /** Live agreement stats for the Driver Station. */
     fun addTelemetry(t: org.firstinspires.ftc.robotcore.external.Telemetry) {
-        t.addData("NN mode", modeName())
-        t.addData(
+        t.addText("NN mode", modeName())
+        t.addText(
             "NN referee",
             "ghost %.0f%% | HSV-killed %.0f%% | %s".fmt(
                 ghostEma * 100, hsvKilledEma * 100, if (fresh()) "fresh" else "asleep",

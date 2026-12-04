@@ -619,7 +619,7 @@ enum class LoaderPhase { HOME, STROKING, STROKED, RETRACTING }
 
 class Loader : Mechanism {
 
-    private val servo = NextServo(LoaderServoName)
+    private val servo by lazy { NextServo(LoaderServoName) }
 
     private var livePhase = LoaderPhase.HOME
     private var motionEndNanos = 0L

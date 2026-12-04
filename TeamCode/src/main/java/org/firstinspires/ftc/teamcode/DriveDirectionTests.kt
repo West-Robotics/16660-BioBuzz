@@ -106,10 +106,10 @@ class WheelDirectionTest : LinearOpMode() {
                 br.power = testPower
             }
 
-            telemetry.addData("frontleft", "%s  enc=%d".fmt(DriveConfig.FL_REVERSED, fl.currentPosition))
-            telemetry.addData("frontright", "%s  enc=%d".fmt(DriveConfig.FR_REVERSED, fr.currentPosition))
-            telemetry.addData("backleft", "%s  enc=%d".fmt(DriveConfig.BL_REVERSED, bl.currentPosition))
-            telemetry.addData("backright", "%s  enc=%d".fmt(DriveConfig.BR_REVERSED, br.currentPosition))
+            telemetry.addText("frontleft", "%s  enc=%d".fmt(DriveConfig.FL_REVERSED, fl.currentPosition))
+            telemetry.addText("frontright", "%s  enc=%d".fmt(DriveConfig.FR_REVERSED, fr.currentPosition))
+            telemetry.addText("backleft", "%s  enc=%d".fmt(DriveConfig.BL_REVERSED, bl.currentPosition))
+            telemetry.addText("backright", "%s  enc=%d".fmt(DriveConfig.BR_REVERSED, br.currentPosition))
             telemetry.addLine("TRUE/FALSE = REVERSED flag. Enc frozen while spinning = dead encoder.")
             telemetry.update()
         }
@@ -149,7 +149,7 @@ class FlywheelDirectionTest : LinearOpMode() {
         if (!hw.anyFlywheel) {
             while (!isStopRequested) {
                 telemetry.addLine("!! NO FLYWHEEL MOTORS DETECTED !!")
-                telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                telemetry.addText("Missing", hw.missingList.joinToString(", "))
                 telemetry.update()
                 sleep(50)
             }
@@ -157,11 +157,12 @@ class FlywheelDirectionTest : LinearOpMode() {
         }
 
         val flywheel = FlyWheel(hasLeft = hw.flywheelLeft, hasRight = hw.flywheelRight)
-        val testRpm = 2000.0
+        var testRpm = 2000.0
         var lastStallReset = false
 
         telemetry.addLine("FLYWHEEL DIRECTION TEST")
         telemetry.addLine("A=left only  B=right only  X=both  Y=stop")
+        telemetry.addLine("DPAD UP=6000 RPM  DPAD DOWN=2000 RPM")
         telemetry.addLine("The two wheels MUST counter-rotate.")
         telemetry.update()
 
@@ -172,6 +173,8 @@ class FlywheelDirectionTest : LinearOpMode() {
             flywheel.update()
             if (gamepad1.back && !lastStallReset) flywheel.resetStall()
             lastStallReset = gamepad1.back
+            if (gamepad1.dpad_up) testRpm = FLYWHEEL_MOTOR_MAX_RPM
+            if (gamepad1.dpad_down) testRpm = 2000.0
 
             val target = if (gamepad1.y) 0.0 else testRpm
 
@@ -187,19 +190,19 @@ class FlywheelDirectionTest : LinearOpMode() {
             if (flywheel.stalled) {
                 telemetry.addLine("!! ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
             }
-            telemetry.addData(
+            telemetry.addText(
                 "Current L/R (A)",
                 "%.1f / %.1f".fmt(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
             )
-            telemetry.addData(
+            telemetry.addText(
                 "Commanded",
                 safeFormat(Locale.US, "%.0f RPM", target),
             )
-            telemetry.addData(
+            telemetry.addText(
                 "LEFT measured",
                 safeFormat(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredLeftRpm(), FLYWHEEL_LEFT_REVERSED),
             )
-            telemetry.addData(
+            telemetry.addText(
                 "RIGHT measured",
                 safeFormat(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredRightRpm(), FLYWHEEL_RIGHT_REVERSED),
             )
@@ -280,16 +283,16 @@ class DriveDirectionCheck : LinearOpMode() {
 
             if (gamepad1.x && locator != null) {
                 val p = locator.pose
-                telemetry.addData(
+                telemetry.addText(
                     "Pose (in)",
                     "x=%.2f  y=%.2f  hdg=%.1f deg".fmt(
                         p.position.x, p.position.y, Math.toDegrees(p.heading.toDouble()),
                     ),
                 )
-                telemetry.addData("Expect after A", "x=+19.69  y=0  hdg=0")
-                telemetry.addData("Localizer", if (locator.usingDeadWheels) "dead wheels" else "drive motors")
+                telemetry.addText("Expect after A", "x=+19.69  y=0  hdg=0")
+                telemetry.addText("Localizer", if (locator.usingDeadWheels) "dead wheels" else "drive motors")
             } else {
-                for (pair in DriveConfig.summary()) telemetry.addData(pair.first, pair.second)
+                for (pair in DriveConfig.summary()) telemetry.addText(pair.first, pair.second)
             }
             telemetry.update()
         }

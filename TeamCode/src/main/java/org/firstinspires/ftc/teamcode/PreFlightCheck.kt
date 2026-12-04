@@ -168,9 +168,9 @@ class PreFlightCheck : LinearOpMode() {
             telemetry.clearAll()
             telemetry.addLine("Twist EACH drive wheel by hand — motors are OFF")
             telemetry.addLine("A = skip remaining motion checks")
-            telemetry.addData("Time left", "%.1f s".fmt((deadline - System.nanoTime()) / 1e9))
+            telemetry.addText("Time left", "%.1f s".fmt((deadline - System.nanoTime()) / 1e9))
             for (i in names.indices) {
-                telemetry.addData(names[i].first, if (moved[i]) "MOVED" else "twist now…")
+                telemetry.addText(names[i].first, if (moved[i]) "MOVED" else "twist now…")
             }
             telemetry.update()
             if (gamepad1.a) {
@@ -228,7 +228,7 @@ class PreFlightCheck : LinearOpMode() {
                 org.firstinspires.ftc.robotcore.external.navigation.AngleUnit.DEGREES
             ) ?: 0.0
         } catch (e: Exception) {
-            fail("IMU", "initialized but cannot read orientation: ${e.message}")
+            warn("IMU", "orientation unavailable: ${e.message ?: e.javaClass.simpleName} — using encoder heading")
             return
         }
         pass("IMU", safeFormat(Locale.US, "initialized, yaw zeroed (now %.1f deg)", yaw))
