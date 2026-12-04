@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import com.acmerobotics.roadrunner.Pose2d
 import org.firstinspires.ftc.robotcore.internal.camera.calibration.CameraCalibration
+import org.firstinspires.ftc.teamcode.fmt
 import org.firstinspires.ftc.vision.VisionProcessor
 import org.opencv.core.Mat
 import org.opencv.imgproc.Imgproc
@@ -287,18 +288,18 @@ class VisionCameraProcessor(
         // Status text
         text.color = Color.WHITE
         c.drawText(
-            "${cameraId.name}  conf=${"%.2f".format(obs.confidence)}  " +
+            "${cameraId.name}  conf=${"%.2f".fmt(obs.confidence)}  " +
                 "trk=${obs.trackedCount} in=${obs.inlierCount} out=${obs.outlierCount}  " +
                 "mapped=${obs.landmarks.count { it.worldXIn != null }}  " +
-                "fps=${"%.0f".format(obs.fps)}",
+                "fps=${"%.0f".fmt(obs.fps)}",
             12f, 30f, text,
         )
         if (obs.motion != null && obs.motion.valid) {
             val m = obs.motion
             text.color = if (obs.ransacOk) Color.GREEN else Color.RED
             c.drawText(
-                "vis dx=${"%.2f".format(m.dxIn)}in dy=${"%.2f".format(m.dyIn)}in " +
-                    "dh=${"%.1f".format(Math.toDegrees(m.dHeadingRad))}deg",
+                "vis dx=${"%.2f".fmt(m.dxIn)}in dy=${"%.2f".fmt(m.dyIn)}in " +
+                    "dh=${"%.1f".fmt(Math.toDegrees(m.dHeadingRad))}deg",
                 12f, 58f, text,
             )
         }

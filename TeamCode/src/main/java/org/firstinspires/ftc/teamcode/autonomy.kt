@@ -208,7 +208,7 @@ object ShooterModel {
     /** Live summary for telemetry / the Driver Station. */
     fun summary(): String =
         if (isCalibrated()) {
-            String.format(Locale.US, "calibrated %.0f-%.0fcm", minRangeCm(), maxRangeCm())
+            safeFormat(Locale.US, "calibrated %.0f-%.0fcm", minRangeCm(), maxRangeCm())
         } else {
             "UNCALIBRATED (physics estimate)"
         }
@@ -572,9 +572,9 @@ class WorldModel {
         val allBalls = balls()
         val modeled = allBalls.count { it.ageSec(now) > WM_VISIBLE_FRESH_SEC }
         val contested = allBalls.count { it.contested }
-        return "balls:%d (%d model, %d contested) flowers:%d opp:%d hive:%s".format(
+        return "balls:%d (%d model, %d contested) flowers:%d opp:%d hive:%s".fmt(
             allBalls.size, modeled, contested, flowers().size, opponents().size,
-            if (hive() != null) "yes(%.0f%%)".format(hiveConfidence * 100) else "no",
+            if (hive() != null) "yes(%.0f%%)".fmt(hiveConfidence * 100) else "no",
         )
     }
 
@@ -688,14 +688,14 @@ class StrategicPlanner {
         if (timeRemainingSec <= PLANNER_PARK_SEC + 2.0) {
             return PlannerDecision(
                 PlannerAction.PARK, -1, "", 0.0, 0.0, 0.0, PLANNER_PARK_SEC,
-                "PARK: %.0fs left".format(timeRemainingSec),
+                "PARK: %.0fs left".fmt(timeRemainingSec),
             )
         }
         if (ballsHeld > 0 && timeRemainingSec <= scoreTime + PLANNER_ENDGAME_MARGIN_SEC) {
             return PlannerDecision(
                 PlannerAction.GO_SCORE, -1, "Hive", 0.0, 0.0,
                 ballsHeld * POLLEN_VALUE, scoreTime,
-                "ENDGAME score run: %.0fs left, need %.1fs".format(timeRemainingSec, scoreTime),
+                "ENDGAME score run: %.0fs left, need %.1fs".fmt(timeRemainingSec, scoreTime),
             )
         }
 
@@ -704,7 +704,7 @@ class StrategicPlanner {
             return PlannerDecision(
                 PlannerAction.GO_SCORE, -1, "Hive", hive.first, hive.second,
                 ballsHeld * POLLEN_VALUE, scoreTime,
-                "FULL (%d balls) -> score".format(ballsHeld),
+                "FULL (%d balls) -> score".fmt(ballsHeld),
             )
         }
 
@@ -761,21 +761,21 @@ class StrategicPlanner {
             return PlannerDecision(
                 PlannerAction.GO_SCORE, -1, "Hive", hive.first, hive.second,
                 ballsHeld * POLLEN_VALUE, scoreTime,
-                "score beats collecting (%.2f vs %.2f density)".format(scoreDensity, bestDensity),
+                "score beats collecting (%.2f vs %.2f density)".fmt(scoreDensity, bestDensity),
             )
         }
         if (flowerWins) {
             return PlannerDecision(
                 PlannerAction.USE_FLOWER, bestFlower!!.id, bestFlower.label,
                 bestFlower.fieldXcm, bestFlower.fieldYcm, POLLEN_VALUE, flowerTime,
-                "best density %.3f (flower)".format(flowerDensity),
+                "best density %.3f (flower)".fmt(flowerDensity),
             )
         }
         if (ballWins || (bestBall != null && ballsHeld == 0)) {
             return PlannerDecision(
                 PlannerAction.COLLECT_BALL, bestBall!!.id, bestBall.label,
                 bestBall.fieldXcm, bestBall.fieldYcm, bestEffValue, bestTime,
-                "best density %.3f (val %.1f conf %.0f%%)".format(
+                "best density %.3f (val %.1f conf %.0f%%)".fmt(
                     bestDensity, bestBall.value, bestBall.confidence * 100,
                 ),
             )

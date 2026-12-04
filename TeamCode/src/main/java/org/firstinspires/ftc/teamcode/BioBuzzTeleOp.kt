@@ -682,10 +682,10 @@ class BioBuzzTeleOp : LinearOpMode() {
                 if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
                 if (anchorPaused) telemetry.addLine("ANCHOR PAUSED — release and move sticks to re-arm")
                 if (poseHoldPaused) telemetry.addLine("POSE HOLD PAUSED — release and move sticks to re-arm")
-                telemetry.addData("LOADER", "%d strokes fired".format(loader.strokeCount))
+                telemetry.addData("LOADER", "%d strokes fired".fmt(loader.strokeCount))
                 telemetry.addData(
                     "FLYWHEEL",
-                    "cmd %.0f  L %.0f  R %.0f RPM  %s".format(
+                    "cmd %.0f  L %.0f  R %.0f RPM  %s".fmt(
                         shootingRpm,
                         flywheel.measuredLeftRpm(),
                         flywheel.measuredRightRpm(),
@@ -696,7 +696,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                 if (ball != null) {
                     telemetry.addData(
                         "BALL ${ball.label}",
-                        "%.1f cm, %.1f deg".format(ball.distanceCm, ball.bearingDeg),
+                        "%.1f cm, %.1f deg".fmt(ball.distanceCm, ball.bearingDeg),
                     )
                 } else if (!manualOnly) {
                     telemetry.addData("BALL", "none visible")
@@ -711,7 +711,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                     telemetry.addData(
                         "Drive mode",
                         if (useJjDrive) "JJ (raw stick) | Y toggles"
-                        else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".format(
+                        else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".fmt(
                             if (fieldCentric) "FIELD-CENTRIC" else "robot-centric",
                             if (poseHold && stillPose != null) " [HOLDING]" else "",
                             if (poseHold) "ON" else "OFF",
@@ -719,7 +719,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                     )
                     telemetry.addData(
                         "Pose",
-                        "(%.2f, %.2f) %.1f deg | loc: %s".format(
+                        "(%.2f, %.2f) %.1f deg | loc: %s".fmt(
                             locator.pose.position.x, locator.pose.position.y,
                             Math.toDegrees(locator.pose.heading.toDouble()),
                             if (locator.usingDeadWheels) "dead wheels" else "drive motors",
@@ -729,10 +729,10 @@ class BioBuzzTeleOp : LinearOpMode() {
                 cpuSnapshot?.let { cpu ->
                     telemetry.addData(
                         "CPU / heap MB",
-                        "%s | J %.0f N %s".format(
+                        "%s | J %.0f N %s".fmt(
                             formatCpuPercent(cpu.processCpuPercent),
                             cpu.javaHeapMb,
-                            cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                            cpu.nativeHeapMb?.let { "%.0f".fmt(it) } ?: "?",
                         ),
                     )
                     cpu.threads.take(2).forEach { thread ->

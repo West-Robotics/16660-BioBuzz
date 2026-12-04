@@ -1204,6 +1204,14 @@ native and already optimized. Custom code is justified where it removes actual
 duplicate work, as with the shared HSV processor, not where it reimplements the
 same native algorithms with extra JNI overhead.
 
+### Formatting crash diagnostics
+
+All production format calls use `SafeFormat.kt`. Valid output is unchanged. An
+illegal conversion now returns the original format, arguments, and exception in
+readable text instead of killing the OpMode, and emits a `format_error` Black
+Box event with the same diagnostic data. If this appears in telemetry or a log,
+use the displayed format string to locate the underlying bad conversion.
+
 **UP CAM fps** and **FRONT CAM fps** in telemetry report the complete portal
 rate, not a localization-only rate. **Neural Net Test** also reports HSV
 processing milliseconds, neural-worker inference time, and dropped worker frames.
@@ -1663,6 +1671,7 @@ code runs.
 │   ├── BallTrackFilter.kt             # Position/velocity covariance filtering
 │   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine
 │   ├── RollingDecelerationCalibrator.kt # Automatic v²-vs-distance floor calibration
+│   ├── SafeFormat.kt                  # Crash-safe formatting + format_error diagnostics
 │   ├── hivescoring.kt                 # HiveScoring, BallLocator, TagInfoOverlay
 │   ├── cameras.kt                     # Legacy VisionSystem
 │   ├── ControlFrame.kt                # 20 ms motor-poll frame limiter

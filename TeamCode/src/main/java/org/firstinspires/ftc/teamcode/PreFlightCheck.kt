@@ -168,7 +168,7 @@ class PreFlightCheck : LinearOpMode() {
             telemetry.clearAll()
             telemetry.addLine("Twist EACH drive wheel by hand — motors are OFF")
             telemetry.addLine("A = skip remaining motion checks")
-            telemetry.addData("Time left", "%.1f s".format((deadline - System.nanoTime()) / 1e9))
+            telemetry.addData("Time left", "%.1f s".fmt((deadline - System.nanoTime()) / 1e9))
             for (i in names.indices) {
                 telemetry.addData(names[i].first, if (moved[i]) "MOVED" else "twist now…")
             }
@@ -231,7 +231,7 @@ class PreFlightCheck : LinearOpMode() {
             fail("IMU", "initialized but cannot read orientation: ${e.message}")
             return
         }
-        pass("IMU", String.format(Locale.US, "initialized, yaw zeroed (now %.1f deg)", yaw))
+        pass("IMU", safeFormat(Locale.US, "initialized, yaw zeroed (now %.1f deg)", yaw))
     }
 
     // ---------------------------------------------------------- dead wheels
@@ -308,7 +308,7 @@ class PreFlightCheck : LinearOpMode() {
             if (left < 100.0 || right < 100.0) {
                 fail(
                     "Flywheels",
-                    String.format(
+                    safeFormat(
                         Locale.US,
                         "did not reach %d RPM (L=%.0f R=%.0f)",
                         FLYWHEEL_TEST_RPM.toInt(), left, right,
@@ -318,7 +318,7 @@ class PreFlightCheck : LinearOpMode() {
             }
             pass(
                 "Flywheels",
-                String.format(Locale.US, "both spin (L=%.0f R=%.0f RPM)", left, right),
+                safeFormat(Locale.US, "both spin (L=%.0f R=%.0f RPM)", left, right),
             )
         } catch (e: Exception) {
             fail("Flywheels", "error: ${e.message ?: e.javaClass.simpleName}")
@@ -384,10 +384,10 @@ class PreFlightCheck : LinearOpMode() {
             if (volts < BATTERY_MIN_VOLTS) {
                 fail(
                     "Battery",
-                    String.format(Locale.US, "%.1f V — below %.1f V, do not compete", volts, BATTERY_MIN_VOLTS),
+                    safeFormat(Locale.US, "%.1f V — below %.1f V, do not compete", volts, BATTERY_MIN_VOLTS),
                 )
             } else {
-                pass("Battery", String.format(Locale.US, "%.1f V", volts))
+                pass("Battery", safeFormat(Locale.US, "%.1f V", volts))
             }
         } else {
             warn("Battery", "could not read the voltage sensor")

@@ -267,12 +267,12 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 if (flywheel.stalled) {
                     telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
                 }
-                telemetry.addData("CLOCK", "%.0fs left".format(remaining))
-                telemetry.addData("PLAN", "%s — %s".format(decision.action.name, decision.rationale))
+                telemetry.addData("CLOCK", "%.0fs left".fmt(remaining))
+                telemetry.addData("PLAN", "%s — %s".fmt(decision.action.name, decision.rationale))
                 telemetry.addData("BALLS HELD", "$ballsHeld / $MAX_BALLS_HELD")
                 telemetry.addData("WORLD", world.summary())
                 telemetry.addData(
-                    "FLYWHEEL", "%.0f / %.0f RPM".format(
+                    "FLYWHEEL", "%.0f / %.0f RPM".fmt(
                         flywheel.measuredLeftRpm(), flywheel.measuredRightRpm(),
                     ),
                 )
@@ -342,7 +342,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                     }
                     telemetry.addData(
                         "PICKUP ${track.id}",
-                        "%s | %.0fcm | sigma %.0fcm".format(terminal.phase.name, terminal.distanceCm, track.positionSigmaCm),
+                        "%s | %.0fcm | sigma %.0fcm".fmt(terminal.phase.name, terminal.distanceCm, track.positionSigmaCm),
                     )
                 }
             }

@@ -332,7 +332,7 @@ object NeuralReferee {
         t.addData("NN mode", modeName())
         t.addData(
             "NN referee",
-            "ghost %.0f%% | HSV-killed %.0f%% | %s".format(
+            "ghost %.0f%% | HSV-killed %.0f%% | %s".fmt(
                 ghostEma * 100, hsvKilledEma * 100, if (fresh()) "fresh" else "asleep",
             ),
         )
@@ -701,7 +701,7 @@ class DetectorProcessor(context: Context) : VisionProcessor, AutoCloseable {
                 stroke,
             )
             c.drawText(
-                "NN %s %.0f%%".format(
+                "NN %s %.0f%%".fmt(
                     org.firstinspires.ftc.teamcode.NN_LABELS.getOrElse(d.labelId) { "?" },
                     d.confidence * 100,
                 ),

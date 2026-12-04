@@ -359,13 +359,13 @@ class HiveScoring(
             t.addData("HIVE tag", "none visible")
         } else {
             val quality = if (target.percentClusterFound > 0) {
-                String.format(Locale.US, "%d%% cluster", target.percentClusterFound)
+                safeFormat(Locale.US, "%d%% cluster", target.percentClusterFound)
             } else {
-                String.format(Locale.US, "%.0f px", target.pixelDiagonal)
+                safeFormat(Locale.US, "%.0f px", target.pixelDiagonal)
             }
             t.addData(
                 "HIVE ${target.label}",
-                String.format(Locale.US, "%.1f cm, %.1f deg, %s", target.distanceCm, target.bearingDeg, quality) +
+                safeFormat(Locale.US, "%.1f cm, %.1f deg, %s", target.distanceCm, target.bearingDeg, quality) +
                     if (target.fromFtcPose) " [ftcPose]" else " [pixel]",
             )
         }
@@ -638,7 +638,7 @@ class TagInfoOverlay : VisionProcessor {
             else -> Color.WHITE
         }
 
-        val text = String.format(
+        val text = safeFormat(
             Locale.US, "%s: %.0fcm %+.1f° %s",
             t.label, t.distanceCm, t.bearingDeg, zone.name,
         )

@@ -93,4 +93,4 @@ internal class ProcfsCpuProfiler(
     }
 }
 
-internal fun formatCpuPercent(percent: Double?): String = percent?.let { "%.0f%%".format(it) } ?: "warmup"
+internal fun formatCpuPercent(percent: Double?): String = percent?.let { "%.0f%%".fmt(it) } ?: "warmup"

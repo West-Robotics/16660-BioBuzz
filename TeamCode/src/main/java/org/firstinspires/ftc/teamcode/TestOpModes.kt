@@ -73,7 +73,7 @@ class VisualLocalizationTest : LinearOpMode() {
 
             val s = vision.snapshot()
             val snapshotAgeMs = if (s != null) (System.nanoTime() - s.timestampNanos) / 1e6 else 0.0
-            telemetry.addData("Snapshot age ms", "%.1f".format(snapshotAgeMs))
+            telemetry.addData("Snapshot age ms", "%.1f".fmt(snapshotAgeMs))
             telemetry.update()
             sleep(50)
         }
@@ -194,9 +194,9 @@ class CameraCalibrationOpMode : LinearOpMode() {
             telemetry.addLine("----------------------------------------")
             telemetry.addData(
                 "FLOOR MODEL",
-                "tilt %.0fdeg from vertical | near blind edge %s cm".format(
+                "tilt %.0fdeg from vertical | near blind edge %s cm".fmt(
                     GROUND_CAM_TILT_FROM_VERTICAL_DEG,
-                    floorTargets.nearBallBlindDistanceCm()?.let { "%.1f".format(it) } ?: "n/a",
+                    floorTargets.nearBallBlindDistanceCm()?.let { "%.1f".fmt(it) } ?: "n/a",
                 ),
             )
             val visibleFloorTargets = floorTargets.visibleTargets()
@@ -218,7 +218,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
             visibleFloorTargets.take(3).forEach { target ->
                 telemetry.addData(
                     "FLOOR ${target.label}",
-                    "%.1fcm %+.1fdeg | sigma %.1fcm%s".format(
+                    "%.1fcm %+.1fdeg | sigma %.1fcm%s".fmt(
                         target.distanceCm, target.bearingDeg, target.positionSigmaCm,
                         if (target.clipped) " | CLIPPED" else "",
                     ),
@@ -229,7 +229,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
                 "ROLLING FIT",
                 when {
                     rollingCalibrator.capturing -> "recording ${rollingCalibrator.sampleCount} samples — B to finish"
-                    rollingResult != null -> "a %.1f cm/s² | R² %.3f | %.0fcm | %d samples".format(
+                    rollingResult != null -> "a %.1f cm/s² | R² %.3f | %.0fcm | %d samples".fmt(
                         rollingResult.decelerationCmPerSec2, rollingResult.fitR2,
                         rollingResult.distanceCm, rollingResult.sampleCount,
                     )
@@ -239,7 +239,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
             rollingCalibrator.medianDeceleration()?.let {
                 telemetry.addData(
                     "ROLLING MEDIAN",
-                    "%.1f cm/s² across %d runs -> BALL_ROLLING_DECELERATION_CM_PER_SEC2".format(
+                    "%.1f cm/s² across %d runs -> BALL_ROLLING_DECELERATION_CM_PER_SEC2".fmt(
                         it, rollingCalibrator.validRunCount,
                     ),
                 )
@@ -348,15 +348,15 @@ class CameraCalibrationOpMode : LinearOpMode() {
         val hFovDeg = 2 * Math.toDegrees(atan(camWidth / 2.0 / m.focalPx))
         telemetry.addData(
             "$name tag ${m.id}",
-            String.format(Locale.US, "%.0fx%.0f px, center (%.0f, %.0f)", m.widthPx, m.heightPx, m.centerPx.x, m.centerPx.y),
+            safeFormat(Locale.US, "%.0fx%.0f px, center (%.0f, %.0f)", m.widthPx, m.heightPx, m.centerPx.x, m.centerPx.y),
         )
         telemetry.addData(
             "$name LIVE focal",
-            String.format(Locale.US, "%.0f px  (configured %.0f, %+.1f%%)", m.focalPx, configuredFocal, (m.focalPx / configuredFocal - 1.0) * 100.0),
+            safeFormat(Locale.US, "%.0f px  (configured %.0f, %+.1f%%)", m.focalPx, configuredFocal, (m.focalPx / configuredFocal - 1.0) * 100.0),
         )
         telemetry.addData(
             "$name check",
-            String.format(Locale.US, "dist w/ cfg = %.0f cm (actual %.0f), hFOV %.1f deg", distWithCfgCm, knownDistanceCm, hFovDeg),
+            safeFormat(Locale.US, "dist w/ cfg = %.0f cm (actual %.0f), hFOV %.1f deg", distWithCfgCm, knownDistanceCm, hFovDeg),
         )
         telemetry.addData("$name write to", writeTarget)
     }
@@ -367,7 +367,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
         } else if (held.isNotEmpty()) {
             val avg = held.average()
             val std = sqrt(held.sumOf { (it - avg) * (it - avg) } / held.size)
-            telemetry.addData("HELD AVERAGE", String.format(Locale.US, "%.0f px  (%d samples, +/- %.1f)", avg, held.size, std))
+            telemetry.addData("HELD AVERAGE", safeFormat(Locale.US, "%.0f px  (%d samples, +/- %.1f)", avg, held.size, std))
             telemetry.addLine("^^ write this number into VisionConfig.kt")
         } else {
             telemetry.addData("HOLD", "press A to start averaging")
@@ -376,7 +376,7 @@ class CameraCalibrationOpMode : LinearOpMode() {
 
     private fun overlayText(name: String, m: TagMeasure?, configuredFocal: Double): String {
         if (m == null) return "$name\nno tag in view"
-        return String.format(
+        return safeFormat(
             Locale.US,
             "%s\nfocal ~%.0f px (cfg %.0f)\ntag w=%.0fpx",
             name, m.focalPx, configuredFocal, m.widthPx,
@@ -459,7 +459,7 @@ class FlywheelCalibration : LinearOpMode() {
             telemetry.addLine("FLYWHEEL CALIBRATION (${rpmSteps.size} RPM steps)")
             telemetry.addLine("DPAD UP/DOWN: pick RPM step   DPAD LEFT/RIGHT: fine +/-25")
             telemetry.addLine("A: toggle spin   B: stop   X: FIRE one ball (loader)")
-            telemetry.addData("RPM now", String.format(Locale.US, "%.0f", rpmSteps[stepIdx]))
+            telemetry.addData("RPM now", safeFormat(Locale.US, "%.0f", rpmSteps[stepIdx]))
             telemetry.addData("Curve", ShooterModel.summary())
             telemetry.update()
         }
@@ -503,7 +503,7 @@ class FlywheelCalibration : LinearOpMode() {
                     flywheel.update()
                     telemetry.addData(
                         "SHOT WATCH",
-                        "%.0f RPM (need a %.0f RPM dip)".format(
+                        "%.0f RPM (need a %.0f RPM dip)".fmt(
                             detector.measuredRpm(), SHOT_DIP_THRESHOLD_RPM,
                         ),
                     )
@@ -523,20 +523,20 @@ class FlywheelCalibration : LinearOpMode() {
             }
             telemetry.addData(
                 "Current L/R (A)",
-                "%.1f / %.1f".format(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
+                "%.1f / %.1f".fmt(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
             )
-            telemetry.addData("Commanded", String.format(Locale.US, "%.0f RPM", rpm))
+            telemetry.addData("Commanded", safeFormat(Locale.US, "%.0f RPM", rpm))
             telemetry.addData(
                 "Measured L/R",
-                String.format(Locale.US, "%.0f / %.0f RPM", flywheel.measuredLeftRpm(), flywheel.measuredRightRpm()),
+                safeFormat(Locale.US, "%.0f / %.0f RPM", flywheel.measuredLeftRpm(), flywheel.measuredRightRpm()),
             )
             telemetry.addData("AT SPEED", flywheel.isAtSpeed(rpm))
             telemetry.addData(
-                "Step", "%d/%d (fine %+.0f)".format(stepIdx + 1, rpmSteps.size, fineRpm),
+                "Step", "%d/%d (fine %+.0f)".fmt(stepIdx + 1, rpmSteps.size, fineRpm),
             )
             telemetry.addLine(
                 "FILM THIS SHOT, then note: " +
-                    String.format(Locale.US, "%.0f", rpm) + " RPM -> ? cm",
+                    safeFormat(Locale.US, "%.0f", rpm) + " RPM -> ? cm",
             )
             telemetry.update()
 
@@ -636,9 +636,9 @@ class NnTestOpMode : LinearOpMode() {
             cpuSnapshot?.let { cpu ->
                 telemetry.addData(
                     "CPU / heap MB",
-                    "%s | J %.0f N %s".format(
+                    "%s | J %.0f N %s".fmt(
                         formatCpuPercent(cpu.processCpuPercent), cpu.javaHeapMb,
-                        cpu.nativeHeapMb?.let { "%.0f".format(it) } ?: "?",
+                        cpu.nativeHeapMb?.let { "%.0f".fmt(it) } ?: "?",
                     ),
                 )
                 cpu.threads.take(3).forEach { thread ->
@@ -646,15 +646,15 @@ class NnTestOpMode : LinearOpMode() {
                 }
             }
             vision.addTelemetry(telemetry)
-            telemetry.addData("HSV processing", "%.2f ms".format(ballLocator.processingMs()))
+            telemetry.addData("HSV processing", "%.2f ms".fmt(ballLocator.processingMs()))
             val hsvBreakdown = ballLocator.processingBreakdown()
-            telemetry.addData("HSV conversion", "%.2f ms".format(hsvBreakdown.hsvConversionMs))
+            telemetry.addData("HSV conversion", "%.2f ms".fmt(hsvBreakdown.hsvConversionMs))
             hsvBreakdown.sourceMs.entries.sortedByDescending { it.value }.take(3).forEach { source ->
-                telemetry.addData("HSV ${source.key}", "%.2f ms".format(source.value))
+                telemetry.addData("HSV ${source.key}", "%.2f ms".fmt(source.value))
             }
             telemetry.addData(
                 "NN worker",
-                "%.1f ms | dropped %d".format(detector.inferenceMs(), detector.droppedFrames()),
+                "%.1f ms | dropped %d".fmt(detector.inferenceMs(), detector.droppedFrames()),
             )
 
             val targets = ballLocator.visibleTargets()
@@ -663,33 +663,33 @@ class NnTestOpMode : LinearOpMode() {
             telemetry.addData("NN mode", NN_DETECTOR_MODE.name)
             telemetry.addData(
                 "NN detections",
-                "%d %s".format(
+                "%d %s".fmt(
                     nn.size,
                     if (NeuralReferee.fresh()) "(fresh)" else "(stale)",
                 ),
             )
             for (d in nn) {
                 telemetry.addData(
-                    "  NN %s".format(d.label),
-                    String.format(Locale.US, "%.0f%% @ (%.0f,%.0f)", d.confidence * 100, d.x, d.y),
+                    "  NN %s".fmt(d.label),
+                    safeFormat(Locale.US, "%.0f%% @ (%.0f,%.0f)", d.confidence * 100, d.x, d.y),
                 )
             }
             telemetry.addData("HSV targets (post-referee)", targets.size)
             for (t in targets.take(4)) {
                 telemetry.addData(
-                    "  HSV %s".format(t.label),
-                    String.format(Locale.US, "%.0fcm %+.1fdeg", t.distanceCm, t.bearingDeg),
+                    "  HSV %s".fmt(t.label),
+                    safeFormat(Locale.US, "%.0fcm %+.1fdeg", t.distanceCm, t.bearingDeg),
                 )
             }
 
             if (ShotPredictor.available) {
-                telemetry.addData("Battery", "%.2fV".format(ShotPredictor.batteryVolts()))
+                telemetry.addData("Battery", "%.2fV".fmt(ShotPredictor.batteryVolts()))
                 for (distCm in listOf(90.0, 110.0, 130.0, 150.0)) {
                     val rpm = ShooterModel.rpmForDistance(distCm)
                     val p = ShotPredictor.pHit(distCm, rpm, ShotPredictor.batteryVolts())
                     telemetry.addData(
-                        "P(hit) %dcm".format(distCm.toInt()),
-                        "rpm %.0f -> %s".format(rpm, p?.let { "%.0f%%".format(it * 100) } ?: "?"),
+                        "P(hit) %dcm".fmt(distCm.toInt()),
+                        "rpm %.0f -> %s".fmt(rpm, p?.let { "%.0f%%".fmt(it * 100) } ?: "?"),
                     )
                 }
             }

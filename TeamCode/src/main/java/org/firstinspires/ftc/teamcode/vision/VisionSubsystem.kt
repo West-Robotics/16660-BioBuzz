@@ -16,6 +16,8 @@ import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.FRONT_CAM_NAME
 import org.firstinspires.ftc.teamcode.MultiColorBallProcessor
 import org.firstinspires.ftc.teamcode.UP_CAM_NAME
+import org.firstinspires.ftc.teamcode.fmt
+import org.firstinspires.ftc.teamcode.safeFormat
 import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
 import org.firstinspires.ftc.teamcode.roadrunner.PoseCorrector
 import org.firstinspires.ftc.vision.VisionPortal
@@ -571,15 +573,15 @@ class VisionSubsystem(
     /** Full telemetry dashboard (see build request section 25). */
     fun addTelemetry(t: Telemetry) {
         val s = fusion.latestSnapshot()
-        val fmt = { v: Double -> String.format(Locale.US, "%.2f", v) }
+        val fmt = { v: Double -> safeFormat(Locale.US, "%.2f", v) }
 
-        t.addData("UP CAM fps", String.format(Locale.US, "%.1f", upPortal?.fps ?: 0f))
-        t.addData("FRONT CAM fps", String.format(Locale.US, "%.1f", frontPortal?.fps ?: 0f))
+        t.addData("UP CAM fps", safeFormat(Locale.US, "%.1f", upPortal?.fps ?: 0f))
+        t.addData("FRONT CAM fps", safeFormat(Locale.US, "%.1f", frontPortal?.fps ?: 0f))
         t.addData("VISION preview", if (previewEnabled) "ON" else "on-demand OFF")
         t.addData(
             "VISION localization",
             if (localizationEnabled()) {
-                "%.1f / %.1f ms".format(upProcessor.processingMs(), frontProcessor.processingMs())
+                "%.1f / %.1f ms".fmt(upProcessor.processingMs(), frontProcessor.processingMs())
             } else {
                 "on-demand OFF"
             },
@@ -600,7 +602,7 @@ class VisionSubsystem(
             obs.landmarks.filter { it.worldXIn != null }.take(3).forEach { lm ->
                 t.addData(
                     "  lm#${lm.id} world (in)",
-                    "%.1f, %.1f, %.1f".format(lm.worldXIn, lm.worldYIn, lm.worldZIn),
+                    "%.1f, %.1f, %.1f".fmt(lm.worldXIn, lm.worldYIn, lm.worldZIn),
                 )
             }
         }
@@ -615,10 +617,10 @@ class VisionSubsystem(
         if (m != null && m.valid) {
             t.addData("VISUAL dx", fmt(m.dxIn))
             t.addData("VISUAL dy", fmt(m.dyIn))
-            t.addData("VISUAL dHeading", String.format(Locale.US, "%.1f deg", Math.toDegrees(m.dHeadingRad)))
+            t.addData("VISUAL dHeading", safeFormat(Locale.US, "%.1f deg", Math.toDegrees(m.dHeadingRad)))
         }
         t.addData("VISUAL pose", "${fmt(s.visualPoseXIn)}, ${fmt(s.visualPoseYIn)}, " +
-            String.format(Locale.US, "%.1f deg", Math.toDegrees(s.visualPoseHeadingRad)))
+            safeFormat(Locale.US, "%.1f deg", Math.toDegrees(s.visualPoseHeadingRad)))
     }
 
     fun close() {

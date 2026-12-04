@@ -106,10 +106,10 @@ class WheelDirectionTest : LinearOpMode() {
                 br.power = testPower
             }
 
-            telemetry.addData("frontleft", "%s  enc=%d".format(DriveConfig.FL_REVERSED, fl.currentPosition))
-            telemetry.addData("frontright", "%s  enc=%d".format(DriveConfig.FR_REVERSED, fr.currentPosition))
-            telemetry.addData("backleft", "%s  enc=%d".format(DriveConfig.BL_REVERSED, bl.currentPosition))
-            telemetry.addData("backright", "%s  enc=%d".format(DriveConfig.BR_REVERSED, br.currentPosition))
+            telemetry.addData("frontleft", "%s  enc=%d".fmt(DriveConfig.FL_REVERSED, fl.currentPosition))
+            telemetry.addData("frontright", "%s  enc=%d".fmt(DriveConfig.FR_REVERSED, fr.currentPosition))
+            telemetry.addData("backleft", "%s  enc=%d".fmt(DriveConfig.BL_REVERSED, bl.currentPosition))
+            telemetry.addData("backright", "%s  enc=%d".fmt(DriveConfig.BR_REVERSED, br.currentPosition))
             telemetry.addLine("TRUE/FALSE = REVERSED flag. Enc frozen while spinning = dead encoder.")
             telemetry.update()
         }
@@ -189,19 +189,19 @@ class FlywheelDirectionTest : LinearOpMode() {
             }
             telemetry.addData(
                 "Current L/R (A)",
-                "%.1f / %.1f".format(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
+                "%.1f / %.1f".fmt(flywheel.leftCurrentAmps() ?: -1.0, flywheel.rightCurrentAmps() ?: -1.0),
             )
             telemetry.addData(
                 "Commanded",
-                String.format(Locale.US, "%.0f RPM", target),
+                safeFormat(Locale.US, "%.0f RPM", target),
             )
             telemetry.addData(
                 "LEFT measured",
-                String.format(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredLeftRpm(), FLYWHEEL_LEFT_REVERSED),
+                safeFormat(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredLeftRpm(), FLYWHEEL_LEFT_REVERSED),
             )
             telemetry.addData(
                 "RIGHT measured",
-                String.format(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredRightRpm(), FLYWHEEL_RIGHT_REVERSED),
+                safeFormat(Locale.US, "%.0f RPM  (reversed=%s)", flywheel.measuredRightRpm(), FLYWHEEL_RIGHT_REVERSED),
             )
             telemetry.update()
         }
@@ -282,7 +282,7 @@ class DriveDirectionCheck : LinearOpMode() {
                 val p = locator.pose
                 telemetry.addData(
                     "Pose (in)",
-                    "x=%.2f  y=%.2f  hdg=%.1f deg".format(
+                    "x=%.2f  y=%.2f  hdg=%.1f deg".fmt(
                         p.position.x, p.position.y, Math.toDegrees(p.heading.toDouble()),
                     ),
                 )
