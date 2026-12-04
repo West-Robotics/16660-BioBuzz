@@ -1220,7 +1220,9 @@ Telemetry values use `addText`, which forces the `Object` overload and displays
 Strings literally. This prevents a percent-formatted result from being parsed a
 second time by `TelemetryImpl`. Intentional `caption, format, args...` calls use
 `addFormatted`, preserving the SDK's native formatting API. The source audit
-rejects direct `addData` calls outside that wrapper.
+rejects direct `addData` calls outside that wrapper. `TelemetryCompositionTest`
+reproduces the original exception in the real `TelemetryImpl` and proves that
+`addText` composes the same percent-formatted value without throwing.
 
 `FormatStringAuditTest` also scans every production `.fmt`, `safeFormat`, and
 `String.format` literal and validates it with Java's actual `Formatter`, failing
