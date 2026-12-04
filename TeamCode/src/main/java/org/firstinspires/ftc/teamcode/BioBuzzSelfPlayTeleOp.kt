@@ -109,7 +109,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
             while (!isStopRequested) {
                 telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
                 telemetry.addLine("SelfPlay stays PARKED — run BioBuzz TeleOp (manual) instead.")
-                telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                telemetry.addText("Missing", hw.missingList.joinToString(", "))
                 telemetry.update()
                 sleep(50) // don't busy-spin a core during INIT
             }
@@ -157,9 +157,9 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
             telemetry.addLine("SELF-PLAY: the robot drives itself.")
             telemetry.addLine("HOLD LEFT TRIGGER = deadman (release = STOP)")
             telemetry.addLine("Y during the match = force a score run")
-            telemetry.addData("ALLIANCE", SELECTED_TEAM.name)
+            telemetry.addText("ALLIANCE", SELECTED_TEAM.name)
             telemetry.addLine("D-pad LEFT/RIGHT selects alliance")
-            telemetry.addData("Planner", world.summary())
+            telemetry.addText("Planner", world.summary())
             telemetry.update()
         }
 
@@ -233,7 +233,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                         "record" to "guard", "deadman" to deadman, "tipping" to tipping,
                         "tiltDeg" to (tiltGuard?.tiltDeg() ?: 0.0),
                     )
-                    telemetry.addData(
+                    telemetry.addText(
                         "SUPERVISOR",
                         if (!deadman) "DEADMAN RELEASED — stopped" else "TILT GUARD — stopped",
                     )
@@ -267,11 +267,11 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                 if (flywheel.stalled) {
                     telemetry.addLine("!! FLYWHEEL ${flywheel.stallSide} STALLED — motors OFF; clear jam, press Back !!")
                 }
-                telemetry.addData("CLOCK", "%.0fs left".fmt(remaining))
-                telemetry.addData("PLAN", "%s — %s".fmt(decision.action.name, decision.rationale))
-                telemetry.addData("BALLS HELD", "$ballsHeld / $MAX_BALLS_HELD")
-                telemetry.addData("WORLD", world.summary())
-                telemetry.addData(
+                telemetry.addText("CLOCK", "%.0fs left".fmt(remaining))
+                telemetry.addText("PLAN", "%s — %s".fmt(decision.action.name, decision.rationale))
+                telemetry.addText("BALLS HELD", "$ballsHeld / $MAX_BALLS_HELD")
+                telemetry.addText("WORLD", world.summary())
+                telemetry.addText(
                     "FLYWHEEL", "%.0f / %.0f RPM".fmt(
                         flywheel.measuredLeftRpm(), flywheel.measuredRightRpm(),
                     ),
@@ -340,7 +340,7 @@ class BioBuzzSelfPlayTeleOp : LinearOpMode() {
                             drive.setDrivePowers(steerTo(track.fieldXcm, track.fieldYcm, px, py, h, maxPower))
                         }
                     }
-                    telemetry.addData(
+                    telemetry.addText(
                         "PICKUP ${track.id}",
                         "%s | %.0fcm | sigma %.0fcm".fmt(terminal.phase.name, terminal.distanceCm, track.positionSigmaCm),
                     )

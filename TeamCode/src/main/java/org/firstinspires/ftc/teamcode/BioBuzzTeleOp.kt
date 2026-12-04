@@ -183,14 +183,14 @@ class BioBuzzTeleOp : LinearOpMode() {
 
             telemetry.addLine("BioBuzz TeleOp: LB=capture assist  RB=shoot assist")
             telemetry.addLine("D-pad UP: toggle full camera preview (off = maximum FPS)")
-            telemetry.addData("Cameras", vision?.cameraMode ?: "NO CAMERAS — vision inactive")
-            telemetry.addData("ALLIANCE", SELECTED_TEAM.name)
+            telemetry.addText("Cameras", vision?.cameraMode ?: "NO CAMERAS — vision inactive")
+            telemetry.addText("ALLIANCE", SELECTED_TEAM.name)
             telemetry.addLine("Select with D-pad: LEFT = RED, RIGHT = BLUE")
             if (manualOnly) {
                 telemetry.addLine("")
                 telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
                 telemetry.addLine("-> falling back to MANUAL ONLY mode")
-                telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                telemetry.addText("Missing", hw.missingList.joinToString(", "))
             }
             telemetry.update()
         }
@@ -638,7 +638,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                 if (manualOnly) {
                     telemetry.addLine("!! AUTONOMOUS HARDWARE NOT DETECTED !!")
                     telemetry.addLine("-> MANUAL ONLY mode")
-                    telemetry.addData("Missing", hw.missingList.joinToString(", "))
+                    telemetry.addText("Missing", hw.missingList.joinToString(", "))
                 }
                 hive?.addTelemetry(telemetry, target)
             }
@@ -682,8 +682,8 @@ class BioBuzzTeleOp : LinearOpMode() {
                 if (tipping) telemetry.addLine("!! TILT GUARD — drive power cut !!")
                 if (anchorPaused) telemetry.addLine("ANCHOR PAUSED — release and move sticks to re-arm")
                 if (poseHoldPaused) telemetry.addLine("POSE HOLD PAUSED — release and move sticks to re-arm")
-                telemetry.addData("LOADER", "%d strokes fired".fmt(loader.strokeCount))
-                telemetry.addData(
+                telemetry.addText("LOADER", "%d strokes fired".fmt(loader.strokeCount))
+                telemetry.addText(
                     "FLYWHEEL",
                     "cmd %.0f  L %.0f  R %.0f RPM  %s".fmt(
                         shootingRpm,
@@ -694,21 +694,21 @@ class BioBuzzTeleOp : LinearOpMode() {
                 )
                 val ball = if (vision != null) ballLocator?.nearestBall() else null
                 if (ball != null) {
-                    telemetry.addData(
+                    telemetry.addText(
                         "BALL ${ball.label}",
                         "%.1f cm, %.1f deg".fmt(ball.distanceCm, ball.bearingDeg),
                     )
                 } else if (!manualOnly) {
-                    telemetry.addData("BALL", "none visible")
+                    telemetry.addText("BALL", "none visible")
                 }
-                telemetry.addData(
+                telemetry.addText(
                     "Assists",
                     if (manualOnly) "OFF (manual only)"
                     else if (alignAssist) "SHOOT"
                     else if (gamepad1.left_bumper) "CAPTURE" else "off",
                 )
                 if (locator != null) {
-                    telemetry.addData(
+                    telemetry.addText(
                         "Drive mode",
                         if (useJjDrive) "JJ (raw stick) | Y toggles"
                         else "%s%s | LStkBtn toggles | RStkBtn hold %s | Y = JJ".fmt(
@@ -717,7 +717,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                             if (poseHold) "ON" else "OFF",
                         ),
                     )
-                    telemetry.addData(
+                    telemetry.addText(
                         "Pose",
                         "(%.2f, %.2f) %.1f deg | loc: %s".fmt(
                             locator.pose.position.x, locator.pose.position.y,
@@ -727,7 +727,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                     )
                 }
                 cpuSnapshot?.let { cpu ->
-                    telemetry.addData(
+                    telemetry.addText(
                         "CPU / heap MB",
                         "%s | J %.0f N %s".fmt(
                             formatCpuPercent(cpu.processCpuPercent),
@@ -736,7 +736,7 @@ class BioBuzzTeleOp : LinearOpMode() {
                         ),
                     )
                     cpu.threads.take(2).forEach { thread ->
-                        telemetry.addData("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
+                        telemetry.addText("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
                     }
                 }
                 vision?.addTelemetry(telemetry)

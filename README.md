@@ -791,8 +791,8 @@ The IMU is now initialized eagerly inside a `try/catch`:
 
 - If it initializes, its **yaw is zeroed**, so heading reads 0 for the robot's
   current orientation.
-- If it fails, the robot falls back to encoder-only heading and the pre-flight
-  check reports a WARN with the reason.
+- If it fails or its orientation data cannot be read, the robot falls back to
+  encoder-only heading and the pre-flight check reports a WARN with the reason.
 
 ### Why zeroing the yaw matters
 
@@ -859,6 +859,8 @@ the wheels spin fast.
 | B | Only the RIGHT wheel spins |
 | X | BOTH spin — and they **counter-rotate** |
 | Y | Everything stops |
+| D-pad UP | Select 6000 RPM for the test |
+| D-pad DOWN | Select the safer 2000 RPM default |
 
 Telemetry shows commanded RPM, measured RPM, and current for each side. If stall
 protection trips, both motors stop; clear the mechanism, then press **Back** to reset.
@@ -1171,6 +1173,8 @@ duplicate work and CPU contention:
 - Camera previews are paused by default in match OpModes. In **BioBuzz TeleOp**,
   **D-pad Up** resumes/pauses the complete preview, including feature overlays,
   exact blob contours, and tag outlines. Diagnostic OpModes keep previews enabled.
+  If the SDK cannot allocate distinct preview IDs, previews report `UNAVAILABLE`
+  and camera processing continues without them.
 - Optical flow, RANSAC, and landmark mapping are off until visual guidance or
   pose correction actually requests them. Guidance restores the previous state
   when it finishes. **Visual Localization Test** still runs the complete pipeline.
@@ -1211,6 +1215,12 @@ illegal conversion now returns the original format, arguments, and exception in
 readable text instead of killing the OpMode, and emits a `format_error` Black
 Box event with the same diagnostic data. If this appears in telemetry or a log,
 use the displayed format string to locate the underlying bad conversion.
+
+Telemetry values use `addText`, which forces the `Object` overload and displays
+Strings literally. This prevents a percent-formatted result from being parsed a
+second time by `TelemetryImpl`. Intentional `caption, format, args...` calls use
+`addFormatted`, preserving the SDK's native formatting API. The source audit
+rejects direct `addData` calls outside that wrapper.
 
 `FormatStringAuditTest` also scans every production `.fmt`, `safeFormat`, and
 `String.format` literal and validates it with Java's actual `Formatter`, failing
@@ -1676,6 +1686,7 @@ code runs.
 │   ├── TerminalPickupController.kt    # Bounded live-to-blind intake state machine
 │   ├── RollingDecelerationCalibrator.kt # Automatic v²-vs-distance floor calibration
 │   ├── SafeFormat.kt                  # Crash-safe formatting + format_error diagnostics
+│   ├── TelemetryText.kt               # Literal-safe addText + native addFormatted overloads
 │   ├── hivescoring.kt                 # HiveScoring, BallLocator, TagInfoOverlay
 │   ├── cameras.kt                     # Legacy VisionSystem
 │   ├── ControlFrame.kt                # 20 ms motor-poll frame limiter

@@ -16,6 +16,7 @@ import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.teamcode.FRONT_CAM_NAME
 import org.firstinspires.ftc.teamcode.MultiColorBallProcessor
 import org.firstinspires.ftc.teamcode.UP_CAM_NAME
+import org.firstinspires.ftc.teamcode.addText
 import org.firstinspires.ftc.teamcode.fmt
 import org.firstinspires.ftc.teamcode.safeFormat
 import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
@@ -428,8 +429,15 @@ class VisionSubsystem(
      */
     val aprilTagCameraId: CameraId = if (hasUpCamera) CameraId.UP else CameraId.FRONT
 
-    private val portalViewIds =
-        VisionPortal.makeMultiPortalView(2, VisionPortal.MultiPortalLayout.VERTICAL)
+    private val portalViewIds = safePreviewIds(
+        try {
+            VisionPortal.makeMultiPortalView(2, VisionPortal.MultiPortalLayout.VERTICAL)
+        } catch (_: Exception) {
+            null
+        },
+    )
+
+    fun previewAvailable(): Boolean = portalViewIds[0] != 0 && portalViewIds[1] != 0
 
     val upPortal: VisionPortal? =
         if (hasUpCamera) {
@@ -467,8 +475,8 @@ class VisionSubsystem(
 
     init {
         setAprilTagsEnabled(false)
-        setContourCaptureEnabled(previewInitiallyEnabled)
-        if (!previewInitiallyEnabled) {
+        setContourCaptureEnabled(previewInitiallyEnabled && previewAvailable())
+        if (!previewInitiallyEnabled || !previewAvailable()) {
             upPortal?.stopLiveView()
             frontPortal?.stopLiveView()
         }
@@ -502,9 +510,13 @@ class VisionSubsystem(
         }
     }
 
-    fun previewEnabled(): Boolean = previewEnabled
+    fun previewEnabled(): Boolean = previewEnabled && previewAvailable()
 
     fun setPreviewEnabled(enabled: Boolean) {
+        if (enabled && !previewAvailable()) {
+            previewEnabled = false
+            return
+        }
         if (previewEnabled == enabled) return
         previewEnabled = enabled
         setContourCaptureEnabled(enabled)
@@ -575,10 +587,17 @@ class VisionSubsystem(
         val s = fusion.latestSnapshot()
         val fmt = { v: Double -> safeFormat(Locale.US, "%.2f", v) }
 
-        t.addData("UP CAM fps", safeFormat(Locale.US, "%.1f", upPortal?.fps ?: 0f))
-        t.addData("FRONT CAM fps", safeFormat(Locale.US, "%.1f", frontPortal?.fps ?: 0f))
-        t.addData("VISION preview", if (previewEnabled) "ON" else "on-demand OFF")
-        t.addData(
+        t.addText("UP CAM fps", safeFormat(Locale.US, "%.1f", upPortal?.fps ?: 0f))
+        t.addText("FRONT CAM fps", safeFormat(Locale.US, "%.1f", frontPortal?.fps ?: 0f))
+        t.addText(
+            "VISION preview",
+            when {
+                !previewAvailable() -> "UNAVAILABLE"
+                previewEnabled -> "ON"
+                else -> "on-demand OFF"
+            },
+        )
+        t.addText(
             "VISION localization",
             if (localizationEnabled()) {
                 "%.1f / %.1f ms".fmt(upProcessor.processingMs(), frontProcessor.processingMs())
@@ -588,38 +607,38 @@ class VisionSubsystem(
         )
         for (obs in listOfNotNull(s?.up, s?.front)) {
             val label = if (obs.cameraId == CameraId.UP) "UP CAM" else "FRONT CAM"
-            t.addData("$label fps", fmt(obs.fps))
-            t.addData("$label detected", obs.detectedCount)
-            t.addData("$label tracked", obs.trackedCount)
-            t.addData("$label RANSAC inliers", obs.inlierCount)
-            t.addData("$label RANSAC outliers", obs.outlierCount)
-            t.addData("$label confidence", fmt(obs.confidence))
-            t.addData(
+            t.addText("$label fps", fmt(obs.fps))
+            t.addText("$label detected", obs.detectedCount)
+            t.addText("$label tracked", obs.trackedCount)
+            t.addText("$label RANSAC inliers", obs.inlierCount)
+            t.addText("$label RANSAC outliers", obs.outlierCount)
+            t.addText("$label confidence", fmt(obs.confidence))
+            t.addText(
                 "$label landmarks (world-mapped)",
                 "${obs.landmarks.size} (${obs.landmarks.count { it.worldXIn != null }})",
             )
             // A few sample world-mapped landmark coordinates, for map reference.
             obs.landmarks.filter { it.worldXIn != null }.take(3).forEach { lm ->
-                t.addData(
+                t.addText(
                     "  lm#${lm.id} world (in)",
                     "%.1f, %.1f, %.1f".fmt(lm.worldXIn, lm.worldYIn, lm.worldZIn),
                 )
             }
         }
         if (s == null) {
-            t.addData("VISION", "no snapshot yet")
+            t.addText("VISION", "no snapshot yet")
             return
         }
-        t.addData("VISION state", s.state)
-        t.addData("VISION confidence", fmt(s.overallConfidence))
-        t.addData("VISION active cams", s.activeCameras.joinToString(","))
+        t.addText("VISION state", s.state)
+        t.addText("VISION confidence", fmt(s.overallConfidence))
+        t.addText("VISION active cams", s.activeCameras.joinToString(","))
         val m = s.fusedMotion
         if (m != null && m.valid) {
-            t.addData("VISUAL dx", fmt(m.dxIn))
-            t.addData("VISUAL dy", fmt(m.dyIn))
-            t.addData("VISUAL dHeading", safeFormat(Locale.US, "%.1f deg", Math.toDegrees(m.dHeadingRad)))
+            t.addText("VISUAL dx", fmt(m.dxIn))
+            t.addText("VISUAL dy", fmt(m.dyIn))
+            t.addText("VISUAL dHeading", safeFormat(Locale.US, "%.1f deg", Math.toDegrees(m.dHeadingRad)))
         }
-        t.addData("VISUAL pose", "${fmt(s.visualPoseXIn)}, ${fmt(s.visualPoseYIn)}, " +
+        t.addText("VISUAL pose", "${fmt(s.visualPoseXIn)}, ${fmt(s.visualPoseYIn)}, " +
             safeFormat(Locale.US, "%.1f deg", Math.toDegrees(s.visualPoseHeadingRad)))
     }
 

@@ -349,27 +349,27 @@ class HiveScoring(
     fun addTelemetry(t: Telemetry, target: HiveTarget?) {
         val cfg = HiveScoringConfig
         val zone = zoneOf(target)
-        t.addData("TEAM", SELECTED_TEAM.name)
-        t.addData(
+        t.addText("TEAM", SELECTED_TEAM.name)
+        t.addText(
             "HIVE window",
             "${cfg.SHOOT_MIN_RANGE_CM.toInt()}-${ShooterModel.effectiveMaxRangeCm().toInt()} cm " +
                 "(${ShooterModel.summary()}), |angle| <= ${cfg.SHOOT_MAX_BEARING_DEG.toInt()} deg",
         )
         if (target == null) {
-            t.addData("HIVE tag", "none visible")
+            t.addText("HIVE tag", "none visible")
         } else {
             val quality = if (target.percentClusterFound > 0) {
                 safeFormat(Locale.US, "%d%% cluster", target.percentClusterFound)
             } else {
                 safeFormat(Locale.US, "%.0f px", target.pixelDiagonal)
             }
-            t.addData(
+            t.addText(
                 "HIVE ${target.label}",
                 safeFormat(Locale.US, "%.1f cm, %.1f deg, %s", target.distanceCm, target.bearingDeg, quality) +
                     if (target.fromFtcPose) " [ftcPose]" else " [pixel]",
             )
         }
-        t.addData("HIVE zone", zone)
+        t.addText("HIVE zone", zone)
     }
 }
 
