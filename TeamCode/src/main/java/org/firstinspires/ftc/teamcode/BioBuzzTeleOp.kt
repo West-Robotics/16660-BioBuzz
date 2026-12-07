@@ -736,7 +736,8 @@ class BioBuzzTeleOp : LinearOpMode() {
                         ),
                     )
                     cpu.threads.take(2).forEach { thread ->
-                        telemetry.addText("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
+                        val safeName = thread.name.replace("%", "_")
+                        telemetry.addText("CPU $safeName", formatCpuPercent(thread.cpuPercent))
                     }
                 }
                 vision?.addTelemetry(telemetry)

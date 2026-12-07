@@ -649,7 +649,7 @@ class NnTestOpMode : LinearOpMode() {
                     ),
                 )
                 cpu.threads.take(3).forEach { thread ->
-                    telemetry.addText("CPU ${thread.name}", formatCpuPercent(thread.cpuPercent))
+                    telemetry.addText("CPU ${thread.name.replace("%", "_")}", formatCpuPercent(thread.cpuPercent))
                 }
             }
             vision.addTelemetry(telemetry)
