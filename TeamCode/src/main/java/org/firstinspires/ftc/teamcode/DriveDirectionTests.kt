@@ -1,7 +1,6 @@
 package org.firstinspires.ftc.teamcode
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
-import com.qualcomm.robotcore.eventloop.opmode.TeleOp
 import com.qualcomm.robotcore.hardware.DcMotor
 import com.qualcomm.robotcore.hardware.DcMotorEx
 import com.qualcomm.robotcore.hardware.DcMotorSimple
@@ -48,7 +47,6 @@ import kotlin.math.abs
  * This OpMode uses RAW POWER on purpose: it must work even when an encoder
  * is dead, which is exactly when you most need to know the wiring.
  */
-@TeleOp(name = "Wheel Direction Test", group = "Test")
 class WheelDirectionTest : LinearOpMode() {
 
     override fun runOpMode() {
@@ -141,7 +139,6 @@ class WheelDirectionTest : LinearOpMode() {
  *     follows the spin direction). A negative reading for a wheel that is
  *     spinning normally means that wheel's direction flag is flipped.
  */
-@TeleOp(name = "Flywheel Direction Test", group = "Test")
 class FlywheelDirectionTest : LinearOpMode() {
 
     override fun runOpMode() {
@@ -233,7 +230,6 @@ class FlywheelDirectionTest : LinearOpMode() {
  *   If the pose moves sideways instead, the encoder directions do not match
  *   the motor directions — see the note in roadrunner/MecanumDrive.kt.
  */
-@TeleOp(name = "Drive Direction Check", group = "Test")
 class DriveDirectionCheck : LinearOpMode() {
 
     override fun runOpMode() {

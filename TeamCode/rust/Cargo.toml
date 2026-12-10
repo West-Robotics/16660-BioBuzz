@@ -1,0 +1,19 @@
+[package]
+name = "biobuzz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+name = "biobuzz"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+android = ["dep:android_logger", "dep:jni", "dep:log"]
+
+[dependencies]
+android_logger = { version = "0.15", optional = true }
+jni = { version = "0.21", optional = true }
+log = { version = "0.4", optional = true }

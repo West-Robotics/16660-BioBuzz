@@ -1,0 +1,120 @@
+import org.gradle.internal.os.OperatingSystem
+
+def rustDir = file('rust')
+def rustTargets = ['arm64', 'arm']
+
+def resolveCargo = {
+    def configured = System.getenv('BIORUST_CARGO') ?:
+            System.getenv('RUST_ANDROID_GRADLE_CARGO_COMMAND') ?: System.getenv('CARGO')
+    if (configured) {
+        def executable = file(configured)
+        if (!executable.isFile() || !executable.canExecute()) {
+            throw new GradleException("Cargo is not executable: ${executable}")
+        }
+        return executable.absolutePath
+    }
+    def path = System.getenv('PATH')?.split(java.util.regex.Pattern.quote(File.pathSeparator))
+    def found = path?.collect { new File(it, OperatingSystem.current().isWindows() ? 'cargo.exe' : 'cargo') }
+            ?.find { it.isFile() && it.canExecute() }
+    if (!found) {
+        throw new GradleException('Cargo was not found. Install Rust or set BIORUST_CARGO/RUST_ANDROID_GRADLE_CARGO_COMMAND to its executable.')
+    }
+    found.absolutePath
+}
+
+def cargoExecutable = resolveCargo()
+def extraRustFlags = System.getenv('RUSTFLAGS') ?: ''
+def androidRustFlags = "${extraRustFlags} -C link-arg=-Wl,-z,max-page-size=16384".trim()
+
+// The plugin passes these target-specific project properties through to Cargo.
+['AARCH64_LINUX_ANDROID', 'ARMV7_LINUX_ANDROIDEABI'].each { target ->
+    project.ext.set("RUST_ANDROID_GRADLE_TARGET_${target}_RUSTFLAGS", androidRustFlags)
+}
+
+cargo {
+    module = rustDir.absolutePath
+    libname = 'biobuzz'
+    targets = rustTargets
+    apiLevel = 24
+    cargoCommand = cargoExecutable
+    features {
+        defaultAnd('android')
+    }
+}
+
+// Plugin 0.10.0 has one global profile, so retain separate debug and release
+// outputs by reusing its CargoBuildTask for the release build type.
+afterEvaluate {
+    def debugTasks = rustTargets.collect { target ->
+        tasks.findByName("cargoBuild${target.capitalize()}")
+    }
+    if (debugTasks.any { it == null }) {
+        // The plugin reports configuration failures (for example, a missing NDK)
+        // before it creates these tasks; do not mask that failure with another.
+        return
+    }
+
+    def sharedJniDir = file("${buildDir}/rustJniLibs/android")
+    def mainJniDirs = android.sourceSets.getByName('main').jniLibs.srcDirs.findAll { it != sharedJniDir }
+    android.sourceSets.getByName('main').jniLibs.setSrcDirs(mainJniDirs)
+    android.sourceSets.getByName('debug').jniLibs.srcDir(sharedJniDir)
+
+    def releaseBuildDir = file("${buildDir}/rustVariants/release")
+    def releaseJniDir = file("${releaseBuildDir}/rustJniLibs/android")
+    android.sourceSets.getByName('release').jniLibs.srcDir(releaseJniDir)
+
+    def cargoBuildRelease = tasks.register('cargoBuildRelease') {
+        group = 'rust'
+        description = 'Builds the BioBuzz Rust release library for all Android targets.'
+    }
+
+    rustTargets.eachWithIndex { target, index ->
+        def taskSuffix = target.capitalize()
+        def debugTask = debugTasks[index]
+        def releaseTask = tasks.register("cargoBuild${taskSuffix}Release", debugTask.class.superclass) {
+            group = 'rust'
+            description = "Builds the BioBuzz Rust release library for ${target}."
+
+            toolchain = debugTask.toolchain
+            ndk = debugTask.ndk
+            projectDir = debugTask.projectDir
+            buildDir = releaseBuildDir
+            rootBuildDir = debugTask.rootBuildDir
+            cargoCommand = debugTask.cargoCommand
+            rustcCommand = debugTask.rustcCommand
+            rustupChannel = debugTask.rustupChannel
+            pythonCommand = debugTask.pythonCommand
+            module = debugTask.module
+            libname = debugTask.libname
+            verbose = debugTask.verbose
+            profile = 'release'
+            cargoTargetDir = debugTask.cargoTargetDir
+            targetIncludes = debugTask.targetIncludes
+            featureSpec = debugTask.featureSpec
+            extraCargoBuildArguments = debugTask.extraCargoBuildArguments
+            apiLevels = debugTask.apiLevels
+            generateBuildId = debugTask.generateBuildId
+            toolchainDirectory = debugTask.toolchainDirectory
+            autoConfigureClangSys = debugTask.autoConfigureClangSys
+            targetProperties = debugTask.targetProperties
+
+            dependsOn rootProject.tasks.named('generateLinkerWrapper')
+        }
+        cargoBuildRelease.configure { dependsOn releaseTask }
+    }
+
+    tasks.named('preDebugBuild').configure { dependsOn 'cargoBuild' }
+    tasks.named('preReleaseBuild').configure { dependsOn cargoBuildRelease }
+}
+
+tasks.register('cargoTest', Exec) {
+    group = 'verification'
+    description = 'Runs host-side Rust tests.'
+    workingDir rustDir
+    inputs.files(fileTree(rustDir) {
+        include 'Cargo.toml'
+        include 'Cargo.lock'
+        include 'src/**/*.rs'
+    })
+    commandLine cargoExecutable, 'test', '--manifest-path', file("${rustDir}/Cargo.toml").absolutePath
+}

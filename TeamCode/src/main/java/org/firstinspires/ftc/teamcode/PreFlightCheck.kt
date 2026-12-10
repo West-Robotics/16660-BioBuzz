@@ -1,7 +1,6 @@
 package org.firstinspires.ftc.teamcode
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
-import com.qualcomm.robotcore.eventloop.opmode.TeleOp
 import com.qualcomm.robotcore.hardware.DcMotor
 import com.qualcomm.robotcore.hardware.Servo
 import dev.nextftc.hardware.actuators.NextMotor
@@ -42,7 +41,6 @@ import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
  *   missing camera is NOT READY for a vision-dependent autonomous but may be
  *   perfectly fine for teleop.
  */
-@TeleOp(name = "PRE-FLIGHT CHECK", group = "Test")
 class PreFlightCheck : LinearOpMode() {
 
     private data class Result(

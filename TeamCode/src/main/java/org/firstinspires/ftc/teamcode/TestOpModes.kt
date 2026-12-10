@@ -419,7 +419,6 @@ class CameraCalibrationOpMode : LinearOpMode() {
  * Box — those records are what tools/shooter_refit.py uses to keep refining
  * the shooter curve from real matches.
  */
-@TeleOp(name = "Flywheel Calibration", group = "Test")
 class FlywheelCalibration : LinearOpMode() {
 
     private val rpmSteps = SHOOTER_CALIBRATION_RPM.toList()
