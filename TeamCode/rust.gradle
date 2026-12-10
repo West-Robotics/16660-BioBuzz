@@ -13,9 +13,20 @@ def resolveCargo = {
         }
         return executable.absolutePath
     }
-    def path = System.getenv('PATH')?.split(java.util.regex.Pattern.quote(File.pathSeparator))
-    def found = path?.collect { new File(it, OperatingSystem.current().isWindows() ? 'cargo.exe' : 'cargo') }
-            ?.find { it.isFile() && it.canExecute() }
+    // A Finder/Dock-launched Android Studio inherits launchd's PATH
+    // (/usr/bin:/bin:/usr/sbin:/sbin), which never contains ~/.cargo/bin, so
+    // PATH alone makes the IDE fail to configure this module. Check the
+    // standard rustup install location before falling back to PATH.
+    def executableName = OperatingSystem.current().isWindows() ? 'cargo.exe' : 'cargo'
+    def candidates = []
+    def home = System.getenv('HOME') ?: System.getProperty('user.home')
+    if (home) {
+        candidates << new File(home, ".cargo/bin/${executableName}")
+    }
+    System.getenv('PATH')?.split(java.util.regex.Pattern.quote(File.pathSeparator))?.each {
+        candidates << new File(it, executableName)
+    }
+    def found = candidates.find { it.isFile() && it.canExecute() }
     if (!found) {
         throw new GradleException('Cargo was not found. Install Rust or set BIORUST_CARGO/RUST_ANDROID_GRADLE_CARGO_COMMAND to its executable.')
     }
