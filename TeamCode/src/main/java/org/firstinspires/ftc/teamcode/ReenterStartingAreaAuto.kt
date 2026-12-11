@@ -1,5 +1,6 @@
 package org.firstinspires.ftc.teamcode
 
+import com.qualcomm.robotcore.eventloop.opmode.Autonomous
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
 import dev.nextftc.hardware.actuators.NextMotor
 
@@ -29,6 +30,7 @@ import dev.nextftc.hardware.actuators.NextMotor
  *   [DrivetrainSpec], so there is no magic time constant to tune: 50 cm is
  *   50 cm because the encoders say so.
  */
+@Autonomous(name = "Simple 50cm Out-Back", group = "Auto")
 class ReenterStartingAreaAuto : LinearOpMode() {
 
     /** How far to drive out and back, in centimetres. */

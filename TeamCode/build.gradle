@@ -1,6 +1,5 @@
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
-apply plugin: 'org.mozilla.rust-android-gradle.rust-android'
 
 //
 // build.gradle in TeamCode
@@ -14,11 +13,14 @@ apply plugin: 'org.mozilla.rust-android-gradle.rust-android'
 
 // Custom definitions may go here
 
-// Define android configuration early (before rust.gradle applies)
+// Include common definitions from above.
+apply from: '../build.common.gradle'
+apply from: '../build.dependencies.gradle'
+
 android {
     namespace = 'org.firstinspires.ftc.teamcode'
 
-    kotlinOptions {
+    kotlinOptions{
         jvmTarget = '1.8'
     }
 
@@ -26,20 +28,6 @@ android {
         jniLibs.useLegacyPackaging true
     }
 }
-
-// Include common definitions from above.
-apply from: '../build.common.gradle'
-
-// NDK 27 supports the 16 KB page alignment required by current Android devices.
-android {
-    ndkVersion = '27.3.13750724'
-}
-
-apply from: '../build.dependencies.gradle'
-
-// Import Rust build tasks for native library compilation
-apply from: 'rust.gradle'
-
 repositories {
     maven {
         url 'https://repo.dairy.foundation/releases'
