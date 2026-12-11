@@ -8,6 +8,7 @@ import com.qualcomm.robotcore.hardware.DcMotor
 import com.qualcomm.robotcore.hardware.DcMotorEx
 import com.qualcomm.robotcore.hardware.DcMotorSimple
 import com.qualcomm.robotcore.hardware.IMU
+import com.qualcomm.robotcore.hardware.CRServo
 import com.qualcomm.robotcore.hardware.Servo
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit
 import kotlin.math.abs
@@ -275,24 +276,32 @@ class BioBuzzDriveBackup : LinearOpMode() {
     }
 
     /**
-     * The loader follows the X button with its travel time enforced, which gives
-     * exactly one ball per press: the servo must finish its 800 ms stroke before
-     * the next change is accepted, so a mashed button cannot half-stroke.
-     * Release retracts. Same positions and timings as [Loader].
+     * The loader is a CRServo driven by power.
+     * Press X to feed one ball: power +1.0 for LOADER_STROKE_MS, then stop.
+     * One press = one ball = 800ms feed cycle.
      */
     private fun updateLoader() {
         val now = System.nanoTime()
         val settled = now >= loaderMotionEndsAt
         val pressed = gamepad1.x
 
-        if (settled && pressed != loaderStroked) {
-            val position = if (pressed) LOADER_STROKE_END_POSITION else LOADER_HOME_POSITION
-            if (loaderRef.withDevice { it.position = position } != null) {
-                loaderStroked = pressed
-                if (pressed) loaderStrokes++
-                val travelMs = if (pressed) LOADER_STROKE_MS else LOADER_RETRACT_MS
-                loaderMotionEndsAt = now + (travelMs * 1e6).toLong()
+        // Detect edge: X press starts a feed cycle
+        if (settled && pressed && !loaderStroked) {
+            // Start feeding: power +1.0
+            if (loaderRef.withDevice { it.power = 1.0 } != null) {
+                loaderStroked = true
+                loaderStrokes++
+                loaderMotionEndsAt = now + (LOADER_STROKE_MS * 1e6).toLong()
             }
+        }
+        // After stroke duration, stop the loader
+        if (!settled && loaderStroked && now >= loaderMotionEndsAt) {
+            loaderRef.withDevice { it.power = 0.0 }
+            loaderStroked = false  // Ready for next press
+        }
+        // At rest, ensure power is 0
+        if (settled && !pressed) {
+            loaderRef.withDevice { it.power = 0.0 }
         }
     }
 
@@ -314,7 +323,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         driveRefs.forEach { ref -> ref.withDevice { it.power = 0.0 } }
         flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = 0.0 } }
         intakeRef.withDevice { it.power = 0.0 }
-        loaderRef.withDevice { it.position = LOADER_HOME_POSITION }
+        loaderRef.withDevice { it.power = 0.0 }  // CRServo uses power
     }
 
     // =========================================================== hub supervision
@@ -499,9 +508,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
             power = 0.0
         }
 
-    private fun loaderServo(): Servo? =
-        hardwareMap.tryGet(Servo::class.java, LoaderServoName)?.apply {
-            position = LOADER_HOME_POSITION
+    private fun loaderServo(): CRServo? =
+        hardwareMap.tryGet(CRServo::class.java, LoaderServoName)?.apply {
+            power = 0.0  // CRServo uses power, not position
         }
 
     /** Orientation copied from NativeRobot so the heading sign matches the rest of the robot. */
