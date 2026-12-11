@@ -4,11 +4,11 @@ import com.qualcomm.hardware.lynx.LynxModule
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+import com.qualcomm.robotcore.hardware.CRServo
 import com.qualcomm.robotcore.hardware.DcMotor
 import com.qualcomm.robotcore.hardware.DcMotorEx
 import com.qualcomm.robotcore.hardware.DcMotorSimple
 import com.qualcomm.robotcore.hardware.IMU
-import com.qualcomm.robotcore.hardware.Servo
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit
 import kotlin.math.abs
 
@@ -27,7 +27,7 @@ import kotlin.math.abs
  *     copy of the mixing matrix; that is exactly how the two paths drifted
  *     apart before (see the DriveConfig docs).
  *   * The hardware names and mechanism geometry in globals.kt
- *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [LOADER_HOME_POSITION],
+ *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [IntakeMotor],
  *     …) so a re-measured constant fixes this OpMode and the main one together.
  *   * The IMU orientation from NativeRobot — same mounting, same heading sign.
  *
@@ -82,7 +82,7 @@ import kotlin.math.abs
  *   right bumper   slow mode (40% power)
  *   A / B          intake in / out (hold)
  *   right trigger  flywheel: depth = target rpm, released = stopped
- *   X              loader: one full stroke per press, release to retract
+ *   X / Y          loader: X feeds a ball, Y reverses to clear a jam (hold)
  *   START          zero the IMU heading
  */
 @TeleOp(name = "BioBuzz Drive Backup", group = "TeleOp")
@@ -126,9 +126,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
     private var syncEngaged = false
 
     private var intakePower = 0.0
+    private var loaderPower = 0.0
     private var loaderStroked = false
     private var loaderStrokes = 0
-    private var loaderMotionEndsAt = 0L
     private var heading = 0.0
     private var imuOk = false
 
@@ -144,7 +144,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         telemetry.addLine(if (missing.isEmpty()) "all devices found" else "MISSING: ${missing.joinToString(" ")}")
         telemetry.addLine(if (imuRef.everSeen) "imu found" else "imu not configured — heading unavailable")
         telemetry.addLine("A/B intake   RT flywheel")
-        telemetry.addLine("X loader     RB slow drive")
+        telemetry.addLine("X/Y loader   RB slow drive")
         telemetry.addLine("START zero heading")
         telemetry.update()
 
@@ -184,7 +184,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     /**
      * The right trigger is the throttle: how far it is squeezed is the target
-     * speed, in rpm, from zero to [FLYWHEEL_MOTOR_MAX_RPM]. Releasing it stops
+     * speed, in rpm, from zero to [FLYWHEEL_TELEOP_MAX_RPM]. Releasing it stops
      * both wheels, so there is no armed state a panicked driver can leave on.
      *
      * The wheel is left in RUN_USING_ENCODER for its whole life, set once at
@@ -196,7 +196,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         val throttle = gamepad1.right_trigger.toDouble()
         flywheelTarget =
             if (throttle < TELEOP_INPUT_DEADZONE) 0.0
-            else throttle.coerceAtMost(1.0) * FLYWHEEL_MOTOR_MAX_RPM
+            else throttle.coerceAtMost(1.0) * FLYWHEEL_TELEOP_MAX_RPM
 
         // Measure before commanding: the trim below is a function of what the
         // wheels are doing, not of what they were last told to do.
@@ -265,25 +265,28 @@ class BioBuzzDriveBackup : LinearOpMode() {
     }
 
     /**
-     * The loader follows the X button with its travel time enforced, which gives
-     * exactly one ball per press: the servo must finish its 800 ms stroke before
-     * the next change is accepted, so a mashed button cannot half-stroke.
-     * Release retracts. Same positions and timings as [Loader].
+     * The loader is a CONTINUOUS-ROTATION servo, not a positional one: the
+     * device configured as "loader" casts straight to [CRServo] in the driver's
+     * "Servo Test" OpMode. It therefore has no position to command and is
+     * driven by power alone — X feeds, Y reverses to clear a jam, neither stops
+     * it.
+     *
+     * This is why the loader never moved before: a CRServo is not a [Servo], so
+     * the old `tryGet(Servo::class.java, "loader")` returned null and every
+     * command was dropped on the floor.
      */
     private fun updateLoader() {
-        val now = System.nanoTime()
-        val settled = now >= loaderMotionEndsAt
-        val pressed = gamepad1.x
-
-        if (settled && pressed != loaderStroked) {
-            val position = if (pressed) LOADER_STROKE_END_POSITION else LOADER_HOME_POSITION
-            if (loaderRef.withDevice { it.position = position } != null) {
-                loaderStroked = pressed
-                if (pressed) loaderStrokes++
-                val travelMs = if (pressed) LOADER_STROKE_MS else LOADER_RETRACT_MS
-                loaderMotionEndsAt = now + (travelMs * 1e6).toLong()
-            }
+        val power = when {
+            gamepad1.x -> LOADER_FEED_POWER
+            gamepad1.y -> -LOADER_FEED_POWER
+            else -> 0.0
         }
+        loaderPower = power
+
+        if (gamepad1.x && !loaderStroked) loaderStrokes++
+        loaderStroked = gamepad1.x
+
+        loaderRef.withDevice { it.power = power }
     }
 
     /**
@@ -304,7 +307,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         driveRefs.forEach { ref -> ref.withDevice { it.power = 0.0 } }
         flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = 0.0 } }
         intakeRef.withDevice { it.power = 0.0 }
-        loaderRef.withDevice { it.position = LOADER_HOME_POSITION }
+        loaderRef.withDevice { it.power = 0.0 }
     }
 
     // =========================================================== hub supervision
@@ -369,6 +372,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
     private fun report() {
         telemetry.addText("hubs", hubSummary())
         telemetry.addText("FL FR BL BR", drivePower.joinToString(" ") { "%+.2f".fmt(it) })
+        telemetry.addText("sticks LX LY RX RY", stickLabel())
         telemetry.addText("wheel t/s", encoderSpeeds())
         telemetry.addText("heading", headingLabel())
         telemetry.addText("fly rpm", flywheelMeasuredLabel())
@@ -378,6 +382,19 @@ class BioBuzzDriveBackup : LinearOpMode() {
         telemetry.addText("faults", faultLabel())
         telemetry.update()
     }
+
+    /**
+     * The four raw stick values, with no deadzone or mixing applied. Printed so
+     * a driver can see exactly which axis a stick motion lands on when the
+     * drive feels wrong — a controller reporting its sticks in an unexpected
+     * order is otherwise invisible from the wheel columns alone.
+     */
+    private fun stickLabel(): String = listOf(
+        gamepad1.left_stick_x,
+        gamepad1.left_stick_y,
+        gamepad1.right_stick_x,
+        gamepad1.right_stick_y,
+    ).joinToString(" ") { "%+.2f".fmt(it.toDouble()) }
 
     /** Per-wheel encoder velocity in ticks/s; "--" means the device did not answer. */
     private fun encoderSpeeds(): String =
@@ -420,9 +437,12 @@ class BioBuzzDriveBackup : LinearOpMode() {
         else -> "%.0f deg (last)".fmt(heading)
     }
 
-    private fun loaderLabel(): String =
-        if (!loaderRef.everSeen) "missing"
-        else "${if (loaderStroked) "OUT" else "HOME"}  strokes $loaderStrokes"
+    private fun loaderLabel(): String = when {
+        !loaderRef.everSeen -> "missing"
+        loaderPower > 0.0 -> "FEED  strokes $loaderStrokes"
+        loaderPower < 0.0 -> "REVERSE  strokes $loaderStrokes"
+        else -> "off  strokes $loaderStrokes"
+    }
 
     /**
      * Fault totals plus the most recent message. Non-zero here is information,
@@ -490,9 +510,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
             power = 0.0
         }
 
-    private fun loaderServo(): Servo? =
-        hardwareMap.tryGet(Servo::class.java, LoaderServoName)?.apply {
-            position = LOADER_HOME_POSITION
+    private fun loaderServo(): CRServo? =
+        hardwareMap.tryGet(CRServo::class.java, LoaderServoName)?.apply {
+            power = 0.0
         }
 
     /** Orientation copied from NativeRobot so the heading sign matches the rest of the robot. */
@@ -586,6 +606,14 @@ class BioBuzzDriveBackup : LinearOpMode() {
         const val FLYWHEEL_MOTORS = 2
         const val SLOW_SCALE = 0.4
         const val INTAKE_POWER = 1.0
+        const val LOADER_FEED_POWER = 1.0
+
+        /**
+         * Top of the trigger's range. The wheels themselves are rated to
+         * [FLYWHEEL_MOTOR_MAX_RPM], but teleop shooting wants a lower ceiling
+         * than free speed — full trigger equals this, not the motor's maximum.
+         */
+        const val FLYWHEEL_TELEOP_MAX_RPM = 3000.0
         const val RESCAN_SECONDS = 0.25
         const val MAX_FAULT_CHARS = 40
 
