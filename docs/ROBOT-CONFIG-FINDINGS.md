@@ -6,8 +6,9 @@ and the controller on the Driver Station**, so every branch that touches this
 hardware is wrong in the same way until it is fixed.
 
 Implemented on `no-rust-master` in commits `359edd4` (loader, flywheel
-ceiling) and `2f119d7` (stick remap). Every other branch still needs the
-work described here; see the per-branch checklist at the end.
+ceiling), `2f119d7` (first stick remap) and `b74d4f5` (the axes fix that
+replaces it, after measuring one axis at a time). Every other branch still
+needs the work described here; see the per-branch checklist at the end.
 
 **Read the "Verified how" line before you argue with an item.** The loader
 finding is proven. The stick finding's *axis assignment* is proven and its
@@ -83,41 +84,59 @@ continuous and drive it by power", matching `Servo Test`.
 
 ---
 
-## Finding 2 — the gamepad reports its axes as (left X, right X, left Y, right Y)
+## Finding 2 — every SDK stick field on this controller carries the wrong axis
 
-**Verified how:** four observations on the running robot, each consistent
-with that one axis order and inconsistent with the standard one.
+**Verified how:** stick-by-stick measurement on the running robot, one axis
+at full deflection at a time. This supersedes an earlier, partly wrong table:
+a first pass inferred the order from behaviour alone and got the *left* stick
+backwards, which shipped a build whose left stick drove instead of strafed —
+the "the sticks are swapped" complaint. Measure one axis at a time.
 
 | Stick moved | What the robot did | So that SDK field carries |
 |---|---|---|
-| left stick, left / right | strafes | left stick's horizontal — `left_stick_x` |
-| left stick, forward | **turns in place** | left stick's vertical — `right_stick_x` |
-| right stick, left / right | **forward / back** | right stick's horizontal — `left_stick_y` |
-| right stick, forward | **nothing at all** | right stick's vertical — `right_stick_y` |
+| left stick, left / right | drove **forward / back** | the left stick's horizontal — `right_stick_x` |
+| left stick, up | strafed | the left stick's vertical — `left_stick_x` |
+| right stick, left / right | turned | the right stick's horizontal — `left_stick_y` |
+| right stick, up | **nothing at all** | the right stick's vertical — `right_stick_y` (dead) |
 
-The SDK's field names are not the stick names on this controller: pushing the
-**left** stick forward turns the robot, and the **right** stick drives it
-forwards and backwards. Consequently no drive code that reads
-`left_stick_y` for forward, `left_stick_x` for strafe and `right_stick_x`
-for turn can drive this robot — which is the state of every branch today.
+The SDK's field names carry neither the stick nor the axis of the same name.
+The trap is the left stick: **its two axes are exchanged** between
+`left_stick_x` and `right_stick_x`. So the obvious, standard-looking drive
+code — `-left_stick_y` for forward, `left_stick_x` for strafe,
+`right_stick_x` for turn — does not merely feel odd here, it puts strafe on
+the left stick's up/down and drive on its left/right. That is the state of
+every branch today.
 
 ### The corrected reads
 
 ```kotlin
 // signs follow DriveConfig.mix: +forward, +strafe = right, +turn = right
-val forward = -gamepad1.right_stick_x
-val strafe =  gamepad1.left_stick_x
-val turn =   -gamepad1.left_stick_y
+val forward = -gamepad1.left_stick_x
+val strafe =  -gamepad1.right_stick_x
+val turn =    -gamepad1.left_stick_y
 ```
 
-**Signs are the soft part.** The axis *assignment* above is solid — it is
-what the four observations show. The **signs of forward and turn are
-inferred**, not measured: the driver reported "right stick left = forward",
-which is only consistent with this controller inverting that axis relative
-to a standard one. If forward or turn comes out mirrored on the robot, flip
-that single sign and nothing else.
+**Signs are the soft part; the axis assignment above is measured.** The two
+signs off the left stick are inferred from behaviour, and the strafe one from
+a hedged report ("it went left, I think, maybe right"), so treat it as the
+least certain of the three:
 
-The way to settle it in one run: `BioBuzzDriveBackup` prints a
+* `forward = -left_stick_x` — from "left stick pushed right drives forward,
+  and left drives backward", read through the current `forward =
+  -right_stick_x`. That is a sign flip of the forward axis, so the negation
+  follows; which way *up* goes is then the axis convention, not a second
+  measurement.
+* `strafe = -right_stick_x` — the same deduction carried onto the axis the
+  left stick's horizontal landed on.
+* `turn = -left_stick_y` — unchanged from the previous build, which was
+  already turning from the right stick's left/right. Its **direction is
+  unverified**: the driver only reported that the robot "sort of tries to
+  spin".
+
+If a direction comes out mirrored on the robot, flip that single sign here
+and nothing else.
+
+The way to settle any of it in one run: `BioBuzzDriveBackup` prints a
 `sticks LX LY RX RY` telemetry line with the four raw axis values. Push one
 stick at a time and read which number moves and which way it moves — that is
 the measurement, no inference required.
