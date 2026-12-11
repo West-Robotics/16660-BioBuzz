@@ -1,101 +1,505 @@
 package org.firstinspires.ftc.teamcode
 
+import com.qualcomm.hardware.lynx.LynxModule
+import com.qualcomm.hardware.rev.RevHubOrientationOnRobot
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp
 import com.qualcomm.robotcore.hardware.DcMotor
+import com.qualcomm.robotcore.hardware.DcMotorEx
 import com.qualcomm.robotcore.hardware.DcMotorSimple
+import com.qualcomm.robotcore.hardware.IMU
+import com.qualcomm.robotcore.hardware.Servo
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit
 import kotlin.math.abs
 
 /**
  * ============ DRIVE BACKUP — the OpMode you run when nothing else works ============
  *
- * Touches FOUR MOTORS AND ONE GAMEPAD. Nothing else. No camera, no IMU, no
- * odometry, no Road Runner, no flywheel, no intake, no loader, no native
- * library. If the vision stack, the localization stack, the robot config or
- * the Rust toolchain is broken, this still drives.
+ * Drivetrain, flywheel, intake, loader and one gamepad. That is the whole list.
+ * No camera, no vision, no Road Runner, no odometry solver, no NextFTC, no
+ * native library. If the vision stack, the localization stack, the hub
+ * configuration or the Rust toolchain is broken, this still scores.
  *
- * It reuses [DriveConfig.mix] and the [DriveConfig] polarity flags — the same
- * proven table the main TeleOp and Road Runner both read — so the robot drives
- * the SAME WAY here as it does in "BioBuzz TeleOp". Do not inline a private
- * copy of the mixing matrix; that is exactly how the two paths drifted apart
- * before (see the DriveConfig docs).
+ * WHAT IT REUSES (deliberately):
+ *   * [DriveConfig.mix] and the [DriveConfig] polarity flags — the same proven
+ *     table the main TeleOp and Road Runner both read, so the robot drives the
+ *     SAME WAY here as it does in "BioBuzz TeleOp". Do not inline a private
+ *     copy of the mixing matrix; that is exactly how the two paths drifted
+ *     apart before (see the DriveConfig docs).
+ *   * The hardware names and mechanism geometry in globals.kt
+ *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [LOADER_HOME_POSITION],
+ *     …) so a re-measured constant fixes this OpMode and the main one together.
+ *   * The IMU orientation from NativeRobot — same mounting, same heading sign.
  *
- * MISSING HARDWARE IS NOT AN ERROR. Every motor is looked up with tryGet, so a
- * misnamed or absent wheel leaves that corner dead and prints "MISSING" on the
- * Driver Station instead of throwing. A backup that crashes on a bad config is
- * not a backup.
+ * IT REUSES NOTHING ELSE. In particular it does NOT build the [FlyWheel],
+ * [Intake] or [Loader] classes, because those give up permanently: one failed
+ * hardware access sets `missing = true` forever. That is the correct call for a
+ * match OpMode, where a dead subsystem should stop being retried, and the wrong
+ * call here — this OpMode's entire job is to keep trying. See [DeviceRef].
+ *
+ * ============ NOTHING HERE EVER GIVES UP ============
+ *
+ * The Expansion Hub drops off the USB bus mid-match. Sometimes it comes back,
+ * sometimes it does not, and it does it to everybody. Three rules follow, and
+ * they are the reason this file is longer than a teleop has any right to be:
+ *
+ *   1. NO ACCESS IS UNGUARDED. Every read and write goes through [DeviceRef],
+ *      which catches the throw, counts it and returns a fallback. A dropped hub
+ *      costs one loop tick, never the match.
+ *   2. NO DEVICE IS EVER CONDEMNED. A fault drops the cached device object and
+ *      the handle re-resolves it from the hardware map a moment later, so a hub
+ *      that reconnects is picked back up with no restart and no input from the
+ *      driver. There is no `missing` flag to get stuck on.
+ *   3. THE LOOP NEVER THROWS. No allocation of exceptions per tick either —
+ *      re-resolution is rate limited to [RESCAN_SECONDS] so a device that is
+ *      simply absent does not build an exception every 20 ms.
+ *
+ * The SDK owns the actual USB reconnect; [serviceHubs] only does the two things
+ * it does not: it tells the driver when the link is down, and when a hub that
+ * had dropped answers again it clears the bulk cache, whose values were frozen
+ * at the moment of the disconnect and would otherwise make the recovered hub
+ * look like it is still dead.
+ *
+ * ============ ENCODERS ============
+ *
+ * Read on every motor except the intake, which has none fitted. Flywheel and
+ * drive both report ENCODER-DERIVED values on the Driver Station, because "the
+ * motor is being commanded" and "the wheel is turning" are different facts and
+ * only the encoder knows the second one.
+ *
+ * Drive control itself stays open loop (`RUN_WITHOUT_ENCODER` + power): a
+ * velocity loop on the drivetrain adds a failure mode (a dead encoder commanding
+ * full power) for no benefit in a backup. The encoder is used as an
+ * INSTRUMENT — a wheel reading 0 while its three partners read 1200 is a broken
+ * chain, and that is worth seeing. The flywheel is the opposite case and does
+ * run closed loop, because hitting a repeatable RPM is the whole point of it.
  *
  * Controls:
- *   left stick    drive + strafe
- *   right stick X turn
- *   right bumper  slow mode (40% power)
+ *   left stick     drive + strafe
+ *   right stick X  turn
+ *   right bumper   slow mode (40% power)
+ *   A / B          intake in / out (hold)
+ *   Y              flywheel prime on/off
+ *   X              loader: one full stroke per press, release to retract
+ *   START          zero the IMU heading
  */
 @TeleOp(name = "BioBuzz Drive Backup", group = "TeleOp")
 class BioBuzzDriveBackup : LinearOpMode() {
 
-    override fun runOpMode() {
-        val names = listOf(
-            DrivetrainFrontLeft, DrivetrainFrontRight, DrivetrainBackLeft, DrivetrainBackRight,
-        )
-        // mix() returns FL, FR, BL, BR in that order — keep these lists in step.
-        val reversed = listOf(
-            DriveConfig.FL_REVERSED, DriveConfig.FR_REVERSED, DriveConfig.BL_REVERSED, DriveConfig.BR_REVERSED,
-        )
-        val motors = names.indices.map { acquire(names[it], reversed[it]) }
+    // ------------------------------------------------------------------ devices
+    //
+    // Constructed eagerly, RESOLVED lazily. The lambdas capture `this` and
+    // nothing else, so no hardware is touched until runOpMode() — the SDK
+    // builds OpMode instances at registration time, when hardwareMap is not
+    // there yet.
 
-        telemetry.addLine("BioBuzz Drive Backup")
-        telemetry.addLine("${motors.count { it != null }}/4 drive motors found")
-        names.indices.filter { motors[it] == null }.forEach {
-            telemetry.addLine("MISSING: ${names[it]}")
-        }
+    private val driveRefs = listOf(
+        Triple(DrivetrainFrontLeft, DriveConfig.FL_REVERSED, "FL"),
+        Triple(DrivetrainFrontRight, DriveConfig.FR_REVERSED, "FR"),
+        Triple(DrivetrainBackLeft, DriveConfig.BL_REVERSED, "BL"),
+        Triple(DrivetrainBackRight, DriveConfig.BR_REVERSED, "BR"),
+    ).map { (name, reversed, label) -> DeviceRef(label) { driveMotor(name, reversed) } }
+
+    private val flywheelRefs = listOf(
+        Triple(FlywheelLeftMotor, FLYWHEEL_LEFT_REVERSED, "L"),
+        Triple(FlywheelRightMotor, FLYWHEEL_RIGHT_REVERSED, "R"),
+    ).map { (name, reversed, label) -> DeviceRef(label) { flywheelMotor(name, reversed) } }
+
+    private val intakeRef = DeviceRef("intake") { intakeMotor() }
+    private val loaderRef = DeviceRef("loader") { loaderServo() }
+    private val imuRef = DeviceRef("imu") { imuDevice() }
+
+    // ------------------------------------------------------------------- state
+    // Mirrored so telemetry can report what was APPLIED, not what was asked for.
+    // If a hub is down these keep their last value and the fault counters move.
+
+    private var drivePower = DoubleArray(DRIVE_MOTORS)
+    private var flywheelOn = false
+    private var flywheelButtonWasDown = false
+    private var intakePower = 0.0
+    private var loaderStroked = false
+    private var loaderStrokes = 0
+    private var loaderMotionEndsAt = 0L
+    private var heading = 0.0
+    private var imuOk = false
+
+    private var hubs: List<LynxModule> = emptyList()
+    private var hubsNextScanAt = 0.0
+    private var hubsWereLost = false
+
+    override fun runOpMode() {
+        warmUp()
+
+        telemetry.addLine("BioBuzz Drive Backup — drive + flywheel + intake + loader")
+        val missing = missingDevices()
+        telemetry.addLine(if (missing.isEmpty()) "all devices found" else "MISSING: ${missing.joinToString(" ")}")
+        telemetry.addLine(if (imuRef.everSeen) "imu found" else "imu not configured — heading unavailable")
+        telemetry.addLine("A/B intake   Y flywheel")
+        telemetry.addLine("X loader     RB slow drive")
+        telemetry.addLine("START zero heading")
         telemetry.update()
 
         waitForStart()
 
         while (opModeIsActive()) {
-            // Same sign conventions the main TeleOp uses: +forward, +strafe = right,
-            // +turn = clockwise.
-            val forward = deadzone(-gamepad1.left_stick_y.toDouble())
-            val strafe = deadzone(gamepad1.left_stick_x.toDouble())
-            val turn = deadzone(gamepad1.right_stick_x.toDouble())
-
-            val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
-            val wheels = DriveConfig.mix(forward, strafe, turn)
-
-            motors.forEachIndexed { i, motor -> setPower(motor, wheels[i] * scale) }
-
-            telemetry.addText("FL FR BL BR", wheels.joinToString(" ") { "%+.2f".fmt(it * scale) })
-            telemetry.addText("speed", if (scale < 1.0) "SLOW" else "full")
-            telemetry.update()
+            serviceHubs()
+            updateDrive()
+            updateFlywheel()
+            updateIntake()
+            updateLoader()
+            updateImu()
+            report()
         }
 
-        motors.forEach { setPower(it, 0.0) }
+        stopEverything()
     }
 
-    private fun acquire(name: String, reversed: Boolean): DcMotor? = try {
-        hardwareMap.tryGet(DcMotor::class.java, name)?.apply {
-            direction = if (reversed) DcMotorSimple.Direction.REVERSE else DcMotorSimple.Direction.FORWARD
+    // ================================================================ mechanism
+
+    private fun updateDrive() {
+        // Same sign conventions the main TeleOp uses: +forward, +strafe = right,
+        // +turn = clockwise.
+        val forward = deadzone(-gamepad1.left_stick_y.toDouble())
+        val strafe = deadzone(gamepad1.left_stick_x.toDouble())
+        val turn = deadzone(gamepad1.right_stick_x.toDouble())
+
+        val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
+        val wheels = DriveConfig.mix(forward, strafe, turn)
+
+        drivePower = DoubleArray(DRIVE_MOTORS) { (wheels[it] * scale).coerceIn(-1.0, 1.0) }
+        driveRefs.forEachIndexed { index, ref ->
+            val power = drivePower[index]
+            ref.withDevice { it.power = power }
+        }
+    }
+
+    private fun updateFlywheel() {
+        if (gamepad1.y && !flywheelButtonWasDown) flywheelOn = !flywheelOn
+        flywheelButtonWasDown = gamepad1.y
+
+        // The wheel is left in RUN_USING_ENCODER for its whole life, set once at
+        // resolve time. That is what makes it safe to command a reconnected
+        // wheel with one line and no mode bookkeeping: stop is simply a target
+        // of zero, and a fresh handle comes back already in the right mode.
+        val targetTicks = if (flywheelOn) FLYWHEEL_PRIME_RPM * FLYWHEEL_MOTOR_ENCODER_CPR / 60.0 else 0.0
+        flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = targetTicks } }
+    }
+
+    private fun updateIntake() {
+        val power = when {
+            gamepad1.a -> INTAKE_POWER
+            gamepad1.b -> -INTAKE_POWER
+            else -> 0.0
+        }
+        intakePower = power
+
+        // Open loop and encoder-free by design: this is the one motor with no
+        // encoder fitted, so there is nothing to read even if we wanted to.
+        intakeRef.withDevice { it.power = power }
+    }
+
+    /**
+     * The loader follows the X button with its travel time enforced, which gives
+     * exactly one ball per press: the servo must finish its 800 ms stroke before
+     * the next change is accepted, so a mashed button cannot half-stroke.
+     * Release retracts. Same positions and timings as [Loader].
+     */
+    private fun updateLoader() {
+        val now = System.nanoTime()
+        val settled = now >= loaderMotionEndsAt
+        val pressed = gamepad1.x
+
+        if (settled && pressed != loaderStroked) {
+            val position = if (pressed) LOADER_STROKE_END_POSITION else LOADER_HOME_POSITION
+            if (loaderRef.withDevice { it.position = position } != null) {
+                loaderStroked = pressed
+                if (pressed) loaderStrokes++
+                val travelMs = if (pressed) LOADER_STROKE_MS else LOADER_RETRACT_MS
+                loaderMotionEndsAt = now + (travelMs * 1e6).toLong()
+            }
+        }
+    }
+
+    /**
+     * Optional by design. The IMU is read for heading only — a rough "which way
+     * am I facing" for the driver — and never feeds the drivetrain, so a missing
+     * or late BNO055 costs nothing but one telemetry line. The last good heading
+     * is held so a dropout shows as a stale-but-sane number, not as zero.
+     */
+    private fun updateImu() {
+        if (gamepad1.start) imuRef.withDevice { it.resetYaw() }
+
+        val read = imuRef.withDevice { it.robotYawPitchRollAngles.getYaw(AngleUnit.DEGREES) }
+        imuOk = read != null
+        if (read != null) heading = read
+    }
+
+    private fun stopEverything() {
+        driveRefs.forEach { ref -> ref.withDevice { it.power = 0.0 } }
+        flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = 0.0 } }
+        intakeRef.withDevice { it.power = 0.0 }
+        loaderRef.withDevice { it.position = LOADER_HOME_POSITION }
+    }
+
+    // =========================================================== hub supervision
+
+    /**
+     * Keeps an eye on the Lynx modules themselves. The SDK owns the USB
+     * reconnect; this adds the two pieces of glue it does not provide.
+     */
+    private fun serviceHubs() {
+        val modules = pollHubs()
+        val lost = modules.any { notResponding(it) }
+
+        if (lost) {
+            hubsWereLost = true
+        } else if (hubsWereLost) {
+            // The hub answered again. Its bulk cache still holds the values from
+            // just before the drop, and stale cached values are exactly what
+            // makes a recovered hub look like a dead one. One clear fixes it.
+            hubsWereLost = false
+            modules.forEach { module ->
+                try {
+                    module.clearBulkCache()
+                } catch (_: Exception) {
+                    // Still flapping; the next loop will try again.
+                }
+            }
+        }
+    }
+
+    private fun pollHubs(): List<LynxModule> {
+        if (hubs.isEmpty() && runtime >= hubsNextScanAt) {
+            hubs = try {
+                hardwareMap.getAll(LynxModule::class.java).toList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (hubs.isEmpty()) hubsNextScanAt = runtime + RESCAN_SECONDS
+        }
+        return hubs
+    }
+
+    private fun notResponding(module: LynxModule): Boolean =
+        try {
+            module.isNotResponding()
+        } catch (_: Exception) {
+            true
+        }
+
+    private fun hubSummary(): String {
+        val modules = pollHubs()
+        if (modules.isEmpty()) return "no hubs detected"
+        val lost = modules.count { notResponding(it) }
+        return when {
+            lost == 0 -> "${modules.size} hub(s) ok"
+            lost == modules.size -> "ALL HUBS LOST — retrying"
+            else -> "$lost/${modules.size} hub(s) LOST — retrying"
+        }
+    }
+
+    // ================================================================= telemetry
+
+    private fun report() {
+        telemetry.addText("hubs", hubSummary())
+        telemetry.addText("FL FR BL BR", drivePower.joinToString(" ") { "%+.2f".fmt(it) })
+        telemetry.addText("wheel t/s", encoderSpeeds())
+        telemetry.addText("heading", headingLabel())
+        telemetry.addText("fly rpm", flywheelRpm())
+        telemetry.addText("intake", intakeLabel())
+        telemetry.addText("loader", loaderLabel())
+        telemetry.addText("faults", faultLabel())
+        telemetry.update()
+    }
+
+    /** Per-wheel encoder velocity in ticks/s; "--" means the device did not answer. */
+    private fun encoderSpeeds(): String =
+        driveRefs.joinToString(" ") { ref ->
+            ref.withDevice { "%.0f".fmt(it.velocity) } ?: "--"
+        }
+
+    private fun flywheelRpm(): String =
+        flywheelRefs.joinToString(" ") { ref ->
+            ref.withDevice { "%.0f".fmt(it.velocity * 60.0 / FLYWHEEL_MOTOR_ENCODER_CPR) } ?: "--"
+        }
+
+    private fun intakeLabel(): String = when {
+        !intakeRef.everSeen -> "missing"
+        intakePower > 0.0 -> "IN"
+        intakePower < 0.0 -> "OUT"
+        else -> "off"
+    }
+
+    /** A dropout shows as the last good heading marked stale, never as a false zero. */
+    private fun headingLabel(): String = when {
+        !imuRef.everSeen -> "not configured"
+        imuOk -> "%.0f deg".fmt(heading)
+        else -> "%.0f deg (last)".fmt(heading)
+    }
+
+    private fun loaderLabel(): String =
+        if (!loaderRef.everSeen) "missing"
+        else "${if (loaderStroked) "OUT" else "HOME"}  strokes $loaderStrokes"
+
+    /**
+     * Fault totals plus the most recent message. Non-zero here is information,
+     * not an alarm: one or two means a hub hiccuped and recovered, and the
+     * devices named in the message are back in service unless the fault count
+     * is still climbing.
+     */
+    private fun faultLabel(): String {
+        val total = totalFaults()
+        if (total == 0) return "none"
+        return "$total  ${lastFaultText()}"
+    }
+
+    private fun totalFaults(): Int =
+        driveRefs.sumOf { it.faults } + flywheelRefs.sumOf { it.faults } +
+            intakeRef.faults + loaderRef.faults + imuRef.faults
+
+    private fun lastFaultText(): String =
+        (driveRefs + flywheelRefs).mapNotNull { it.lastFault }
+            .plus(listOfNotNull(intakeRef.lastFault, loaderRef.lastFault, imuRef.lastFault))
+            .firstOrNull()
+            ?.take(MAX_FAULT_CHARS)
+            ?: "-"
+
+    // ============================================================ device plumbing
+
+    private fun warmUp() {
+        (driveRefs + flywheelRefs).forEach { it.acquire() }
+        intakeRef.acquire()
+        loaderRef.acquire()
+        imuRef.acquire()
+    }
+
+    private fun missingDevices(): List<String> =
+        (driveRefs + flywheelRefs).filterNot { it.everSeen }.map { it.label } +
+            listOfNotNull(
+                "intake".takeIf { !intakeRef.everSeen },
+                "loader".takeIf { !loaderRef.everSeen },
+            )
+
+    private fun driveMotor(name: String, reversed: Boolean): DcMotorEx? =
+        hardwareMap.tryGet(DcMotorEx::class.java, name)?.apply {
+            direction = directionOf(reversed)
             zeroPowerBehavior = DcMotor.ZeroPowerBehavior.BRAKE
             mode = DcMotor.RunMode.RUN_WITHOUT_ENCODER
             power = 0.0
         }
-    } catch (_: Exception) {
-        null
-    }
 
-    private fun setPower(motor: DcMotor?, power: Double) {
-        val m = motor ?: return
-        try {
-            m.power = power.coerceIn(-1.0, 1.0)
-        } catch (_: Exception) {
-            // A motor that fails mid-match must never take down the drivetrain.
+    private fun flywheelMotor(name: String, reversed: Boolean): DcMotorEx? =
+        hardwareMap.tryGet(DcMotorEx::class.java, name)?.apply {
+            direction = directionOf(reversed)
+            zeroPowerBehavior = DcMotor.ZeroPowerBehavior.FLOAT
+            mode = DcMotor.RunMode.RUN_USING_ENCODER
+            power = 0.0
         }
-    }
+
+    private fun intakeMotor(): DcMotor? =
+        hardwareMap.tryGet(DcMotor::class.java, IntakeMotor)?.apply {
+            direction = DcMotorSimple.Direction.FORWARD
+            zeroPowerBehavior = DcMotor.ZeroPowerBehavior.FLOAT
+            mode = DcMotor.RunMode.RUN_WITHOUT_ENCODER
+            power = 0.0
+        }
+
+    private fun loaderServo(): Servo? =
+        hardwareMap.tryGet(Servo::class.java, LoaderServoName)?.apply {
+            position = LOADER_HOME_POSITION
+        }
+
+    /** Orientation copied from NativeRobot so the heading sign matches the rest of the robot. */
+    private fun imuDevice(): IMU? =
+        hardwareMap.tryGet(IMU::class.java, RR_IMU_NAME)?.apply {
+            initialize(
+                IMU.Parameters(
+                    RevHubOrientationOnRobot(
+                        RevHubOrientationOnRobot.LogoFacingDirection.RIGHT,
+                        RevHubOrientationOnRobot.UsbFacingDirection.UP,
+                    ),
+                ),
+            )
+        }
+
+    private fun directionOf(reversed: Boolean): DcMotorSimple.Direction =
+        if (reversed) DcMotorSimple.Direction.REVERSE else DcMotorSimple.Direction.FORWARD
 
     private fun deadzone(value: Double): Double =
         if (abs(value) < TELEOP_INPUT_DEADZONE) 0.0 else value
 
+    /**
+     * A lazily resolved hardware handle that never gives up.
+     *
+     * [acquire] resolves the device on demand and caches it; [withDevice] runs
+     * an access against it and, if that access throws, drops the reference so
+     * the next call resolves a fresh one. Between them a device that vanishes
+     * and returns — the Expansion Hub's favourite trick — is picked back up
+     * automatically and a fault costs one loop tick instead of the match.
+     *
+     * Re-resolution is rate limited to [RESCAN_SECONDS]. Without that, a device
+     * that is simply not configured would build a fresh exception every loop
+     * tick, which is a real cost at 50 Hz and buys nothing.
+     */
+    private inner class DeviceRef<T : Any>(val label: String, private val resolve: () -> T?) {
+        private var cached: T? = null
+        private var nextAttemptAt = 0.0
+
+        /** True once the device has ever answered — telemetry only. */
+        var everSeen = false
+            private set
+
+        /** Faults since the OpMode started — telemetry only. */
+        var faults = 0
+            private set
+
+        /** Message from the most recent fault, kept for post-match diagnosis. */
+        var lastFault: String? = null
+            private set
+
+        fun acquire(): T? {
+            cached?.let { return it }
+            val now = runtime
+            if (now < nextAttemptAt) return null
+
+            cached = try {
+                resolve()
+            } catch (e: Exception) {
+                note(e)
+                null
+            }
+            if (cached != null) {
+                everSeen = true
+            } else {
+                nextAttemptAt = now + RESCAN_SECONDS
+            }
+            return cached
+        }
+
+        /** Runs [action] against the device, or returns null if it is unavailable or throws. */
+        fun <R> withDevice(action: (T) -> R): R? {
+            val device = acquire() ?: return null
+            return try {
+                action(device)
+            } catch (e: Exception) {
+                note(e)
+                cached = null
+                nextAttemptAt = runtime + RESCAN_SECONDS
+                null
+            }
+        }
+
+        private fun note(e: Exception) {
+            faults++
+            lastFault = "$label: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     private companion object {
+        const val DRIVE_MOTORS = 4
         const val SLOW_SCALE = 0.4
+        const val INTAKE_POWER = 1.0
+        const val RESCAN_SECONDS = 0.25
+        const val MAX_FAULT_CHARS = 40
     }
 }
