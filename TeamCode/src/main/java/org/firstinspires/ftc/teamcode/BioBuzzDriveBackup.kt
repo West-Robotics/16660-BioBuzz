@@ -166,25 +166,31 @@ class BioBuzzDriveBackup : LinearOpMode() {
     // ================================================================ mechanism
 
     private fun updateDrive() {
-        // AXIS ORDER OF THIS CONTROLLER. It reports its axes as
-        //     (left X, right X, left Y, right Y)
-        // so the four fields the SDK names "left"/"right" do NOT carry the stick
-        // of the same name. Measured on the robot: the left stick strafes, the
-        // left stick's forward turns, the right stick's left/right drives
-        // forward/back, and the right stick's forward does nothing. That is
-        // this order exactly — `left_stick_y` is the RIGHT stick's horizontal
-        // and `right_stick_x` is the LEFT stick's vertical.
+        // AXIS ORDER OF THIS CONTROLLER. Measured on the robot one axis at a
+        // time, every stick at full deflection:
+        //     left stick, left/right   -> SDK right_stick_x
+        //     left stick, up/down      -> SDK left_stick_x
+        //     right stick, left/right  -> SDK left_stick_y
+        //     right stick, up/down     -> SDK right_stick_y  (dead)
+        // so the SDK's field names carry neither the stick nor the axis of the
+        // same name. The part that reads as "the sticks are swapped" is the
+        // LEFT stick's two axes being exchanged between left_stick_x and
+        // right_stick_x: the obvious reading of this gamepad
+        // (-left_stick_y, left_stick_x, right_stick_x) puts strafe on the left
+        // stick's up/down and drive on its left/right, which is exactly what
+        // the driver reported.
         //
-        // The reads below put the LEFT stick back on drive + strafe and the
-        // RIGHT stick back on turn, which is the scheme the driver asked for.
-        // If a direction ever comes out mirrored, flip that one sign here —
-        // nothing else in this OpMode knows how the sticks are wired. The raw
-        // axis values are printed as the "sticks" telemetry line, so which
-        // field a stick lands on can be read straight off the Driver Station.
+        // The reads below put the LEFT stick on drive (its up/down) and strafe
+        // (its left/right), and the RIGHT stick's left/right on turn — the
+        // scheme the driver asked for. If a direction ever comes out mirrored,
+        // flip that one sign here; nothing else in this OpMode knows how the
+        // sticks are wired. The raw axis values are printed as the "sticks"
+        // telemetry line, so which field a stick lands on can be read straight
+        // off the Driver Station.
         //
         // Signs follow DriveConfig.mix: +forward, +strafe = right, +turn = right.
-        val forward = deadzone(-gamepad1.right_stick_x.toDouble())
-        val strafe = deadzone(gamepad1.left_stick_x.toDouble())
+        val forward = deadzone(-gamepad1.left_stick_x.toDouble())
+        val strafe = deadzone(-gamepad1.right_stick_x.toDouble())
         val turn = deadzone(-gamepad1.left_stick_y.toDouble())
 
         val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
