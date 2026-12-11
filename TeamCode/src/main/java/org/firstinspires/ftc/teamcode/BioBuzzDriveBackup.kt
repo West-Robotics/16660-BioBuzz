@@ -76,14 +76,15 @@ import kotlin.math.abs
  * and the two wheels are trimmed against each other's measured rpm on top of
  * that, since a pair running at different speeds throws the ball sideways.
  *
- * Controls:
- *   left stick     drive + strafe
- *   right stick X  turn
- *   right bumper   slow mode (40% power)
- *   A / B          intake in / out (hold)
- *   right trigger  flywheel: depth = target rpm, released = stopped
- *   X              loader: one full stroke per press, release to retract
- *   START          zero the IMU heading
+ * PS5 Controller Controls:
+ *   left stick X  drive (forward/back: left-right)
+ *   right stick X strafe
+ *   left stick Y  turn
+ *   R1            intake toggle ON/OFF
+ *   RT (full)     flywheel to 3000 RPM max (not just >30%)
+ *   X button      loader fire
+ *   RB            slow mode (40% drive power)
+ *   START         zero the IMU heading
  */
 @TeleOp(name = "BioBuzz Drive Backup", group = "TeleOp")
 class BioBuzzDriveBackup : LinearOpMode() {
@@ -125,6 +126,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
     private val flywheelSetpoint = DoubleArray(FLYWHEEL_MOTORS)
     private var syncEngaged = false
 
+    // Intake toggle state: R1 (right bumper) toggles intake ON/OFF
+    private var intakeToggled = false
+    private var lastR1Pressed = false
     private var intakePower = 0.0
     private var loaderStroked = false
     private var loaderStrokes = 0
@@ -143,8 +147,8 @@ class BioBuzzDriveBackup : LinearOpMode() {
         val missing = missingDevices()
         telemetry.addLine(if (missing.isEmpty()) "all devices found" else "MISSING: ${missing.joinToString(" ")}")
         telemetry.addLine(if (imuRef.everSeen) "imu found" else "imu not configured — heading unavailable")
-        telemetry.addLine("A/B intake   RT flywheel")
-        telemetry.addLine("X loader     RB slow drive")
+        telemetry.addLine("R1 intake toggle  RT flywheel (0-3000 RPM)")
+        telemetry.addLine("X loader        RB slow drive")
         telemetry.addLine("START zero heading")
         telemetry.update()
 
@@ -158,6 +162,12 @@ class BioBuzzDriveBackup : LinearOpMode() {
             updateLoader()
             updateImu()
             report()
+            // Detect R1 press for intake toggle (not hold)
+            val r1Pressed = gamepad1.right_bumper
+            if (r1Pressed && !lastR1Pressed) {
+                intakeToggled = !intakeToggled
+            }
+            lastR1Pressed = r1Pressed
         }
 
         stopEverything()
@@ -166,11 +176,13 @@ class BioBuzzDriveBackup : LinearOpMode() {
     // ================================================================ mechanism
 
     private fun updateDrive() {
-        // Same sign conventions the main TeleOp uses: +forward, +strafe = right,
-        // +turn = clockwise.
-        val forward = deadzone(-gamepad1.left_stick_y.toDouble())
-        val strafe = deadzone(gamepad1.left_stick_x.toDouble())
-        val turn = deadzone(gamepad1.right_stick_x.toDouble())
+        // PS5 controller stick mapping (verified on real robot):
+        // -left_stick_x → forward/back (left stick left/right = drive)
+        // -right_stick_x → strafe (right stick left/right = strafe)
+        // -left_stick_y → turn (left stick up/down = turn)
+        val forward = deadzone(-gamepad1.left_stick_x.toDouble())
+        val strafe = deadzone(-gamepad1.right_stick_x.toDouble())
+        val turn = deadzone(-gamepad1.left_stick_y.toDouble())
 
         val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
         val wheels = DriveConfig.mix(forward, strafe, turn)
@@ -183,20 +195,21 @@ class BioBuzzDriveBackup : LinearOpMode() {
     }
 
     /**
-     * The right trigger is the throttle: how far it is squeezed is the target
-     * speed, in rpm, from zero to [FLYWHEEL_MOTOR_MAX_RPM]. Releasing it stops
-     * both wheels, so there is no armed state a panicked driver can leave on.
+     * The right trigger is the throttle: full squeeze (1.0) = FLYWHEEL_TELEOP_MAX_RPM (3000 RPM).
+     * Releasing it stops both wheels, so there is no armed state a panicked driver can leave on.
      *
      * The wheel is left in RUN_USING_ENCODER for its whole life, set once at
      * resolve time. That is what makes it safe to command a reconnected wheel
      * with one line and no mode bookkeeping: stop is simply a target of zero,
      * and a fresh handle comes back already in the right mode.
+     *
+     * Full trigger range (0.0–1.0) is used, capped at FLYWHEEL_TELEOP_MAX_RPM.
+     * Motors can pull higher current during spin-up from stop - this is expected.
      */
     private fun updateFlywheel() {
         val throttle = gamepad1.right_trigger.toDouble()
-        flywheelTarget =
-            if (throttle < TELEOP_INPUT_DEADZONE) 0.0
-            else throttle.coerceAtMost(1.0) * FLYWHEEL_MOTOR_MAX_RPM
+        // Use full trigger range (0.0-1.0) mapped to 0-3000 RPM; no deadzone threshold
+        flywheelTarget = if (throttle > 0.0) throttle.coerceAtMost(1.0) * FLYWHEEL_TELEOP_MAX_RPM else 0.0
 
         // Measure before commanding: the trim below is a function of what the
         // wheels are doing, not of what they were last told to do.
@@ -246,17 +259,14 @@ class BioBuzzDriveBackup : LinearOpMode() {
         val limit = target * SYNC_TRIM_LIMIT_FRACTION
         for (index in 0 until FLYWHEEL_MOTORS) {
             val trim = (SYNC_GAIN * (average - flywheelMeasured[index])).coerceIn(-limit, limit)
-            flywheelSetpoint[index] = (target + trim).coerceIn(0.0, FLYWHEEL_MOTOR_MAX_RPM)
+            flywheelSetpoint[index] = (target + trim).coerceIn(0.0, FLYWHEEL_TELEOP_MAX_RPM)
         }
         return true
     }
 
     private fun updateIntake() {
-        val power = when {
-            gamepad1.a -> INTAKE_POWER
-            gamepad1.b -> -INTAKE_POWER
-            else -> 0.0
-        }
+        // R1 toggles intake ON/OFF using the toggle state detected in runOpMode loop
+        val power = if (intakeToggled) INTAKE_POWER else 0.0
         intakePower = power
 
         // Open loop and encoder-free by design: this is the one motor with no
@@ -408,8 +418,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun intakeLabel(): String = when {
         !intakeRef.everSeen -> "missing"
-        intakePower > 0.0 -> "IN"
-        intakePower < 0.0 -> "OUT"
+        intakeToggled -> "ON"
         else -> "off"
     }
 

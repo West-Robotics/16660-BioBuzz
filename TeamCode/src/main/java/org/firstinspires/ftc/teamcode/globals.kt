@@ -47,6 +47,7 @@ val DRIVE_MOTOR_ENCODER_CPR = DrivetrainSpec.driveTicksPerWheelRev
 const val FLYWHEEL_LEFT_REVERSED = false
 const val FLYWHEEL_RIGHT_REVERSED = true
 const val FLYWHEEL_MOTOR_MAX_RPM = 6000.0
+const val FLYWHEEL_TELEOP_MAX_RPM = 3000.0  // teleop trigger ceiling (not motor max)
 const val FLYWHEEL_MOTOR_ENCODER_CPR = 28.0 // 1:1 gearbox -> 28 CPR at output shaft
 
 // -- Intake: single motor (set to your real motor's spec) --
