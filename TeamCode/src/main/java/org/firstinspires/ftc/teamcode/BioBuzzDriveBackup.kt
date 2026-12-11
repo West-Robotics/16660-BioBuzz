@@ -72,14 +72,16 @@ import kotlin.math.abs
  * full power) for no benefit in a backup. The encoder is used as an
  * INSTRUMENT — a wheel reading 0 while its three partners read 1200 is a broken
  * chain, and that is worth seeing. The flywheel is the opposite case and does
- * run closed loop, because hitting a repeatable RPM is the whole point of it.
+ * run closed loop, because hitting a repeatable RPM is the whole point of it —
+ * and the two wheels are trimmed against each other's measured rpm on top of
+ * that, since a pair running at different speeds throws the ball sideways.
  *
  * Controls:
  *   left stick     drive + strafe
  *   right stick X  turn
  *   right bumper   slow mode (40% power)
  *   A / B          intake in / out (hold)
- *   Y              flywheel prime on/off
+ *   right trigger  flywheel: depth = target rpm, released = stopped
  *   X              loader: one full stroke per press, release to retract
  *   START          zero the IMU heading
  */
@@ -114,8 +116,15 @@ class BioBuzzDriveBackup : LinearOpMode() {
     // If a hub is down these keep their last value and the fault counters move.
 
     private var drivePower = DoubleArray(DRIVE_MOTORS)
-    private var flywheelOn = false
-    private var flywheelButtonWasDown = false
+
+    // Flywheel, in rpm throughout: what the trigger asked for, what each wheel
+    // is measured to be doing, and the setpoint each is actually being given
+    // (which is the target, until the sync trim bends it — see [trimSetpoints]).
+    private var flywheelTarget = 0.0
+    private val flywheelMeasured = DoubleArray(FLYWHEEL_MOTORS) { Double.NaN }
+    private val flywheelSetpoint = DoubleArray(FLYWHEEL_MOTORS)
+    private var syncEngaged = false
+
     private var intakePower = 0.0
     private var loaderStroked = false
     private var loaderStrokes = 0
@@ -134,7 +143,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         val missing = missingDevices()
         telemetry.addLine(if (missing.isEmpty()) "all devices found" else "MISSING: ${missing.joinToString(" ")}")
         telemetry.addLine(if (imuRef.everSeen) "imu found" else "imu not configured — heading unavailable")
-        telemetry.addLine("A/B intake   Y flywheel")
+        telemetry.addLine("A/B intake   RT flywheel")
         telemetry.addLine("X loader     RB slow drive")
         telemetry.addLine("START zero heading")
         telemetry.update()
@@ -173,16 +182,73 @@ class BioBuzzDriveBackup : LinearOpMode() {
         }
     }
 
+    /**
+     * The right trigger is the throttle: how far it is squeezed is the target
+     * speed, in rpm, from zero to [FLYWHEEL_MOTOR_MAX_RPM]. Releasing it stops
+     * both wheels, so there is no armed state a panicked driver can leave on.
+     *
+     * The wheel is left in RUN_USING_ENCODER for its whole life, set once at
+     * resolve time. That is what makes it safe to command a reconnected wheel
+     * with one line and no mode bookkeeping: stop is simply a target of zero,
+     * and a fresh handle comes back already in the right mode.
+     */
     private fun updateFlywheel() {
-        if (gamepad1.y && !flywheelButtonWasDown) flywheelOn = !flywheelOn
-        flywheelButtonWasDown = gamepad1.y
+        val throttle = gamepad1.right_trigger.toDouble()
+        flywheelTarget =
+            if (throttle < TELEOP_INPUT_DEADZONE) 0.0
+            else throttle.coerceAtMost(1.0) * FLYWHEEL_MOTOR_MAX_RPM
 
-        // The wheel is left in RUN_USING_ENCODER for its whole life, set once at
-        // resolve time. That is what makes it safe to command a reconnected
-        // wheel with one line and no mode bookkeeping: stop is simply a target
-        // of zero, and a fresh handle comes back already in the right mode.
-        val targetTicks = if (flywheelOn) FLYWHEEL_PRIME_RPM * FLYWHEEL_MOTOR_ENCODER_CPR / 60.0 else 0.0
-        flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = targetTicks } }
+        // Measure before commanding: the trim below is a function of what the
+        // wheels are doing, not of what they were last told to do.
+        flywheelRefs.forEachIndexed { index, ref ->
+            flywheelMeasured[index] = ref.withDevice { rpmOf(it) } ?: Double.NaN
+        }
+
+        syncEngaged = trimSetpoints()
+        flywheelRefs.forEachIndexed { index, ref ->
+            val ticks = flywheelSetpoint[index] * FLYWHEEL_MOTOR_ENCODER_CPR / 60.0
+            ref.withDevice { it.velocity = ticks }
+        }
+    }
+
+    /**
+     * Fills [flywheelSetpoint] and reports whether the pair is being trimmed
+     * against each other.
+     *
+     * Both wheels are commanded the same speed so the ball leaves straight, but
+     * commanded-equal is not the same as measured-equal: friction, belt tension
+     * and motor wear all differ between the two. So each wheel's setpoint is
+     * nudged by [SYNC_GAIN] times its error against the pair average, clamped to
+     * [SYNC_TRIM_LIMIT_FRACTION] of the target. The hub's own velocity PID
+     * closes the rest of the loop; this only has to steer it.
+     *
+     * The trim engages only when BOTH wheels are genuinely spinning. Before that
+     * — during spin-up, or when one wheel has died or its hub is away — a
+     * wounded wheel would otherwise drag its healthy partner down with it, which
+     * is precisely the failure this OpMode exists to survive. In that state both
+     * are simply given the full target and the pair is reported as open loop.
+     */
+    private fun trimSetpoints(): Boolean {
+        val target = flywheelTarget
+        val left = flywheelMeasured[0]
+        val right = flywheelMeasured[1]
+
+        val bothRunning = target > 0.0 &&
+            left.isFinite() && right.isFinite() &&
+            left >= target * SYNC_MIN_RPM_FRACTION &&
+            right >= target * SYNC_MIN_RPM_FRACTION
+        if (!bothRunning) {
+            for (index in 0 until FLYWHEEL_MOTORS) flywheelSetpoint[index] = target
+            return false
+        }
+
+        val average = (left + right) / 2.0
+        val limit = target * SYNC_TRIM_LIMIT_FRACTION
+        for (index in 0 until FLYWHEEL_MOTORS) {
+            val trim = (SYNC_GAIN * (average - flywheelMeasured[index])).coerceIn(-limit, limit)
+            flywheelSetpoint[index] = (target + trim).coerceIn(0.0, FLYWHEEL_MOTOR_MAX_RPM)
+        }
+        return true
     }
 
     private fun updateIntake() {
@@ -305,7 +371,8 @@ class BioBuzzDriveBackup : LinearOpMode() {
         telemetry.addText("FL FR BL BR", drivePower.joinToString(" ") { "%+.2f".fmt(it) })
         telemetry.addText("wheel t/s", encoderSpeeds())
         telemetry.addText("heading", headingLabel())
-        telemetry.addText("fly rpm", flywheelRpm())
+        telemetry.addText("fly rpm", flywheelMeasuredLabel())
+        telemetry.addText("fly set", flywheelSetpointLabel())
         telemetry.addText("intake", intakeLabel())
         telemetry.addText("loader", loaderLabel())
         telemetry.addText("faults", faultLabel())
@@ -318,10 +385,26 @@ class BioBuzzDriveBackup : LinearOpMode() {
             ref.withDevice { "%.0f".fmt(it.velocity) } ?: "--"
         }
 
-    private fun flywheelRpm(): String =
-        flywheelRefs.joinToString(" ") { ref ->
-            ref.withDevice { "%.0f".fmt(it.velocity * 60.0 / FLYWHEEL_MOTOR_ENCODER_CPR) } ?: "--"
+    /** Encoder-derived rpm per wheel; "--" means the device did not answer. */
+    private fun flywheelMeasuredLabel(): String =
+        flywheelMeasured.joinToString(" ") { if (it.isFinite()) "%.0f".fmt(it) else "--" }
+
+    /**
+     * The setpoint each wheel is being given, and whether the sync trim is
+     * holding them together. "sync" means both wheels are up and being trimmed
+     * against each other; "open" means they are only getting the raw target,
+     * which is normal on spin-up and is what you see if one wheel has dropped
+     * out — the healthy wheel keeps its full speed in that case.
+     */
+    private fun flywheelSetpointLabel(): String {
+        val pair = flywheelSetpoint.joinToString(" ") { "%.0f".fmt(it) }
+        val state = when {
+            flywheelTarget <= 0.0 -> "off"
+            syncEngaged -> "sync"
+            else -> "open"
         }
+        return "$pair  $state"
+    }
 
     private fun intakeLabel(): String = when {
         !intakeRef.everSeen -> "missing"
@@ -395,6 +478,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
             mode = DcMotor.RunMode.RUN_USING_ENCODER
             power = 0.0
         }
+
+    private fun rpmOf(motor: DcMotorEx): Double =
+        motor.velocity * 60.0 / FLYWHEEL_MOTOR_ENCODER_CPR
 
     private fun intakeMotor(): DcMotor? =
         hardwareMap.tryGet(DcMotor::class.java, IntakeMotor)?.apply {
@@ -497,9 +583,19 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private companion object {
         const val DRIVE_MOTORS = 4
+        const val FLYWHEEL_MOTORS = 2
         const val SLOW_SCALE = 0.4
         const val INTAKE_POWER = 1.0
         const val RESCAN_SECONDS = 0.25
         const val MAX_FAULT_CHARS = 40
+
+        // Flywheel sync trim. Deliberately gentle: the hub's velocity PID does
+        // the real work, so this only has to pull two speeds together slowly
+        // enough that the pair cannot hunt. A wheel has to reach half the
+        // target before either is trimmed, so a stalled partner is left to
+        // catch up on its own instead of being compensated for forever.
+        const val SYNC_GAIN = 0.4
+        const val SYNC_TRIM_LIMIT_FRACTION = 0.15
+        const val SYNC_MIN_RPM_FRACTION = 0.5
     }
 }
