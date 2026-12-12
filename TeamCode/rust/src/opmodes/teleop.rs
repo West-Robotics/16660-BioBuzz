@@ -727,7 +727,7 @@ impl BioBuzzTeleOp {
                 output.stop_flywheel = true;
             }
         }
-        let ready_to_fire = input.flywheel.at_speed(shooting_rpm);
+        let ready_to_fire = shooting_rpm > 0.0 && input.flywheel.at_speed(shooting_rpm);
         output.intake = if !input.hardware.intake_motor {
             IntakeCommand::Hold
         } else if self.intake_toggled {
@@ -1307,7 +1307,9 @@ impl BioBuzzTeleOp {
                 shooting_rpm,
                 input.flywheel.left_rpm,
                 input.flywheel.right_rpm,
-                if ready_to_fire {
+                if shooting_rpm <= 0.0 {
+                    "OFF"
+                } else if ready_to_fire {
                     "AT SPEED"
                 } else {
                     "spinning up"
@@ -1724,6 +1726,20 @@ mod tests {
         input.flywheel.right_present = false;
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.flywheel_rpm, None);
+    }
+
+    #[test]
+    fn released_trigger_reports_flywheel_off_instead_of_ready() {
+        let mut op = started();
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(3_000.0);
+        let output = op.update(&full_input(), &mut world, &mut shot);
+        let flywheel = output
+            .telemetry
+            .iter()
+            .find(|line| line.caption.as_deref() == Some("FLYWHEEL"))
+            .expect("flywheel telemetry");
+        assert!(flywheel.text.ends_with("OFF"), "{}", flywheel.text);
     }
 
     #[test]
