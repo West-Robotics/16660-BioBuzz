@@ -28,7 +28,7 @@ import kotlin.math.abs
  *     copy of the mixing matrix; that is exactly how the two paths drifted
  *     apart before (see the DriveConfig docs).
  *   * The hardware names and mechanism geometry in globals.kt
- *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [LOADER_HOME_POSITION],
+ *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [LOADER_STROKE_MS],
  *     …) so a re-measured constant fixes this OpMode and the main one together.
  *   * The IMU orientation from NativeRobot — same mounting, same heading sign.
  *
@@ -73,14 +73,16 @@ import kotlin.math.abs
  * full power) for no benefit in a backup. The encoder is used as an
  * INSTRUMENT — a wheel reading 0 while its three partners read 1200 is a broken
  * chain, and that is worth seeing. The flywheel is the opposite case and does
- * run closed loop, because hitting a repeatable RPM is the whole point of it —
- * and the two wheels are trimmed against each other's measured rpm on top of
- * that, since a pair running at different speeds throws the ball sideways.
+ * run closed loop — but in SOFTWARE on power ([velocityPower]), because hitting
+ * a repeatable RPM is the whole point of it — and the two wheels are trimmed
+ * against each other's measured rpm on top of that, since a pair running at
+ * different speeds throws the ball sideways. The hub's own RUN_USING_ENCODER
+ * loop is deliberately not used: it saturates far above the commanded RPM.
  *
- * PS5 Controller Controls:
- *   left stick X  drive (forward/back: left-right)
- *   right stick X strafe
- *   left stick Y  turn
+ * Controller controls (same sticks as BioBuzz TeleOp):
+ *   left stick Y  drive forward / back
+ *   left stick X  strafe left / right
+ *   right stick X turn left / right
  *   R1            intake toggle ON/OFF
  *   RT (full)     flywheel to 3000 RPM max (not just >30%)
  *   X button      loader fire
@@ -132,6 +134,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
     private var lastR1Pressed = false
     private var intakePower = 0.0
     private var loaderStroked = false
+    private var lastLoaderPress = false
     private var loaderStrokes = 0
     private var loaderMotionEndsAt = 0L
     private var heading = 0.0
@@ -177,13 +180,12 @@ class BioBuzzDriveBackup : LinearOpMode() {
     // ================================================================ mechanism
 
     private fun updateDrive() {
-        // PS5 controller stick mapping (verified on real robot):
-        // -left_stick_x → forward/back (left stick left/right = drive)
-        // -right_stick_x → strafe (right stick left/right = strafe)
-        // -left_stick_y → turn (left stick up/down = turn)
-        val forward = deadzone(-gamepad1.left_stick_x.toDouble())
-        val strafe = deadzone(-gamepad1.right_stick_x.toDouble())
-        val turn = deadzone(-gamepad1.left_stick_y.toDouble())
+        // Same stick reads as BioBuzzTeleOp — push up drives forward, push right
+        // strafes right, right stick left/right turns. A rotated assignment here
+        // is what made the left stick's up/down drive laterally.
+        val forward = deadzone(-gamepad1.left_stick_y.toDouble())
+        val strafe = deadzone(gamepad1.left_stick_x.toDouble())
+        val turn = deadzone(gamepad1.right_stick_x.toDouble())
 
         val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
         val wheels = DriveConfig.mix(forward, strafe, turn)
@@ -199,10 +201,13 @@ class BioBuzzDriveBackup : LinearOpMode() {
      * The right trigger is the throttle: full squeeze (1.0) = FLYWHEEL_TELEOP_MAX_RPM (3000 RPM).
      * Releasing it stops both wheels, so there is no armed state a panicked driver can leave on.
      *
-     * The wheel is left in RUN_USING_ENCODER for its whole life, set once at
-     * resolve time. That is what makes it safe to command a reconnected wheel
-     * with one line and no mode bookkeeping: stop is simply a target of zero,
-     * and a fresh handle comes back already in the right mode.
+     * The wheel runs OPEN LOOP on power, and the velocity loop is closed in
+     * software here ([velocityPower]) instead of the hub's RUN_USING_ENCODER
+     * PID. The hub loop is feedforward-dominated and saturates at a multiple
+     * of the commanded RPM — command 500 and the wheels sit at 3000 — so this
+     * OpMode drives power from the measured encoder itself, with the same
+     * feedforward + P gains the main TeleOp's [FlyWheel] uses (see
+     * nextYellowJacket in motors.kt). Stop is simply a power of zero.
      *
      * Full trigger range (0.0–1.0) is used, capped at FLYWHEEL_TELEOP_MAX_RPM.
      * Motors can pull higher current during spin-up from stop - this is expected.
@@ -220,9 +225,21 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
         syncEngaged = trimSetpoints()
         flywheelRefs.forEachIndexed { index, ref ->
-            val ticks = flywheelSetpoint[index] * FLYWHEEL_MOTOR_ENCODER_CPR / 60.0
-            ref.withDevice { it.velocity = ticks }
+            ref.withDevice { it.power = velocityPower(flywheelSetpoint[index], flywheelMeasured[index]) }
         }
+    }
+
+    /**
+     * Power for one wheel at [setpoint] rpm given its [measured] rpm: feedforward
+     * (full power at the motor's free speed) plus a static term to break stiction,
+     * plus a P term on the error. Negative feedback throughout — a wheel running
+     * fast is driven HARDER DOWN, which is what the hub's velocity loop failed to
+     * do. A missing encoder reading degrades to feedforward only.
+     */
+    private fun velocityPower(setpoint: Double, measured: Double): Double {
+        if (setpoint <= 0.0) return 0.0
+        val error = if (measured.isFinite()) setpoint - measured else 0.0
+        return (FLYWHEEL_KV * setpoint + FLYWHEEL_STATIC_FF + FLYWHEEL_KP * error).coerceIn(-1.0, 1.0)
     }
 
     /**
@@ -233,8 +250,8 @@ class BioBuzzDriveBackup : LinearOpMode() {
      * commanded-equal is not the same as measured-equal: friction, belt tension
      * and motor wear all differ between the two. So each wheel's setpoint is
      * nudged by [SYNC_GAIN] times its error against the pair average, clamped to
-     * [SYNC_TRIM_LIMIT_FRACTION] of the target. The hub's own velocity PID
-     * closes the rest of the loop; this only has to steer it.
+     * [SYNC_TRIM_LIMIT_FRACTION] of the target. [velocityPower] closes the rest
+     * of the loop; this only has to steer it.
      *
      * The trim engages only when BOTH wheels are genuinely spinning. Before that
      * — during spin-up, or when one wheel has died or its hub is away — a
@@ -276,32 +293,25 @@ class BioBuzzDriveBackup : LinearOpMode() {
     }
 
     /**
-     * The loader is a CRServo driven by power.
-     * Press X to feed one ball: power +1.0 for LOADER_STROKE_MS, then stop.
-     * One press = one ball = 800ms feed cycle.
+     * The loader is a CRServo: no position, only power. One X press runs the
+     * feed wheel at +LOADER_FEED_POWER for LOADER_STROKE_MS and then stops, so
+     * a press meters exactly one ball and a mashed button cannot half-stroke —
+     * the next stroke needs a fresh press after the last one finished.
      */
     private fun updateLoader() {
         val now = System.nanoTime()
-        val settled = now >= loaderMotionEndsAt
         val pressed = gamepad1.x
+        val freshPress = pressed && !lastLoaderPress
+        lastLoaderPress = pressed
 
-        // Detect edge: X press starts a feed cycle
-        if (settled && pressed && !loaderStroked) {
-            // Start feeding: power +1.0
-            if (loaderRef.withDevice { it.power = 1.0 } != null) {
-                loaderStroked = true
-                loaderStrokes++
-                loaderMotionEndsAt = now + (LOADER_STROKE_MS * 1e6).toLong()
-            }
-        }
-        // After stroke duration, stop the loader
-        if (!settled && loaderStroked && now >= loaderMotionEndsAt) {
+        if (loaderStroked && now >= loaderMotionEndsAt) {
             loaderRef.withDevice { it.power = 0.0 }
-            loaderStroked = false  // Ready for next press
+            loaderStroked = false
         }
-        // At rest, ensure power is 0
-        if (settled && !pressed) {
-            loaderRef.withDevice { it.power = 0.0 }
+        if (freshPress && !loaderStroked && loaderRef.withDevice { it.power = LOADER_FEED_POWER } != null) {
+            loaderStroked = true
+            loaderStrokes++
+            loaderMotionEndsAt = now + (LOADER_STROKE_MS * 1e6).toLong()
         }
     }
 
@@ -321,9 +331,9 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun stopEverything() {
         driveRefs.forEach { ref -> ref.withDevice { it.power = 0.0 } }
-        flywheelRefs.forEach { ref -> ref.withDevice { it.velocity = 0.0 } }
+        flywheelRefs.forEach { ref -> ref.withDevice { it.power = 0.0 } }
         intakeRef.withDevice { it.power = 0.0 }
-        loaderRef.withDevice { it.power = 0.0 }  // CRServo uses power
+        loaderRef.withDevice { it.power = 0.0 }
     }
 
     // =========================================================== hub supervision
@@ -440,7 +450,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun loaderLabel(): String =
         if (!loaderRef.everSeen) "missing"
-        else "${if (loaderStroked) "OUT" else "HOME"}  strokes $loaderStrokes"
+        else "${if (loaderStroked) "FEEDING" else "idle"}  strokes $loaderStrokes"
 
     /**
      * Fault totals plus the most recent message. Non-zero here is information,
@@ -493,7 +503,10 @@ class BioBuzzDriveBackup : LinearOpMode() {
         hardwareMap.tryGet(DcMotorEx::class.java, name)?.apply {
             direction = directionOf(reversed)
             zeroPowerBehavior = DcMotor.ZeroPowerBehavior.FLOAT
-            mode = DcMotor.RunMode.RUN_USING_ENCODER
+            // Open loop on power; the velocity loop is closed in software
+            // (see velocityPower), because the hub's RUN_USING_ENCODER loop
+            // saturates well above the commanded RPM.
+            mode = DcMotor.RunMode.RUN_WITHOUT_ENCODER
             power = 0.0
         }
 
@@ -510,7 +523,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun loaderServo(): CRServo? =
         hardwareMap.tryGet(CRServo::class.java, LoaderServoName)?.apply {
-            power = 0.0  // CRServo uses power, not position
+            power = 0.0
         }
 
     /** Orientation copied from NativeRobot so the heading sign matches the rest of the robot. */
@@ -606,8 +619,16 @@ class BioBuzzDriveBackup : LinearOpMode() {
         const val INTAKE_POWER = 1.0
         const val RESCAN_SECONDS = 0.25
         const val MAX_FAULT_CHARS = 40
+        const val LOADER_FEED_POWER = 1.0
 
-        // Flywheel sync trim. Deliberately gentle: the hub's velocity PID does
+        // Software velocity loop gains, identical to the main TeleOp's FlyWheel
+        // (nextYellowJacket in motors.kt): full power at the motor's free speed,
+        // a small static term to break stiction, and P on the measured error.
+        const val FLYWHEEL_KV = 1.0 / FLYWHEEL_MOTOR_MAX_RPM
+        const val FLYWHEEL_KP = FLYWHEEL_KV
+        const val FLYWHEEL_STATIC_FF = 0.03
+
+        // Flywheel sync trim. Deliberately gentle: the software loop above does
         // the real work, so this only has to pull two speeds together slowly
         // enough that the pair cannot hunt. A wheel has to reach half the
         // target before either is trimmed, so a stalled partner is left to

@@ -2,8 +2,8 @@ package org.firstinspires.ftc.teamcode
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp
+import com.qualcomm.robotcore.hardware.CRServo
 import com.qualcomm.robotcore.hardware.DcMotor
-import com.qualcomm.robotcore.hardware.Servo
 import dev.nextftc.hardware.actuators.NextMotor
 import java.util.Locale
 import org.firstinspires.ftc.teamcode.roadrunner.MecanumDrive
@@ -344,9 +344,10 @@ class PreFlightCheck : LinearOpMode() {
             warn("Loader", "not configured — the robot can spin up but cannot feed balls")
         } else {
             try {
-                val servo = hardwareMap.get(Servo::class.java, LoaderServoName)
-                servo.position = LOADER_HOME_POSITION
-                pass("Loader", "configured, homed to $LOADER_HOME_POSITION")
+                // The loader is a CRServo: it has no position, only power.
+                val servo = hardwareMap.get(CRServo::class.java, LoaderServoName)
+                servo.power = 0.0
+                pass("Loader", "configured (CRServo), stopped")
             } catch (e: Exception) {
                 fail("Loader", "error: ${e.message ?: e.javaClass.simpleName}")
             }
