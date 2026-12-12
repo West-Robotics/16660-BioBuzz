@@ -28,7 +28,7 @@ import kotlin.math.abs
  *     copy of the mixing matrix; that is exactly how the two paths drifted
  *     apart before (see the DriveConfig docs).
  *   * The hardware names and mechanism geometry in globals.kt
- *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], [LOADER_STROKE_MS],
+ *     ([FlywheelLeftMotor], [FLYWHEEL_MOTOR_ENCODER_CPR], …)
  *     …) so a re-measured constant fixes this OpMode and the main one together.
  *   * The IMU orientation from NativeRobot — same mounting, same heading sign.
  *
@@ -85,7 +85,8 @@ import kotlin.math.abs
  *   right stick X turn left / right
  *   R1            intake toggle ON/OFF
  *   RT (full)     flywheel to 3000 RPM max (not just >30%)
- *   X button      loader fire
+ *   X hold        loader feed (+power)
+ *   Y hold        loader reverse (-power, jam clear)
  *   RB            slow mode (40% drive power)
  *   START         zero the IMU heading
  */
@@ -133,10 +134,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
     private var intakeToggled = false
     private var lastR1Pressed = false
     private var intakePower = 0.0
-    private var loaderStroked = false
-    private var lastLoaderPress = false
-    private var loaderStrokes = 0
-    private var loaderMotionEndsAt = 0L
+    private var loaderPower = 0.0
     private var heading = 0.0
     private var imuOk = false
 
@@ -152,7 +150,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
         telemetry.addLine(if (missing.isEmpty()) "all devices found" else "MISSING: ${missing.joinToString(" ")}")
         telemetry.addLine(if (imuRef.everSeen) "imu found" else "imu not configured — heading unavailable")
         telemetry.addLine("R1 intake toggle  RT flywheel (0-3000 RPM)")
-        telemetry.addLine("X loader        RB slow drive")
+        telemetry.addLine("X hold loader feed   Y hold reverse   RB slow drive")
         telemetry.addLine("START zero heading")
         telemetry.update()
 
@@ -293,26 +291,19 @@ class BioBuzzDriveBackup : LinearOpMode() {
     }
 
     /**
-     * The loader is a CRServo: no position, only power. One X press runs the
-     * feed wheel at +LOADER_FEED_POWER for LOADER_STROKE_MS and then stops, so
-     * a press meters exactly one ball and a mashed button cannot half-stroke —
-     * the next stroke needs a fresh press after the last one finished.
+     * The loader is a CRServo, controlled exactly like the "Servo Test" OpMode
+     * (which is proven on this robot): `hardwareMap.get("loader") as CRServo`,
+     * then power straight from the buttons every loop — X held = feed (+1.0),
+     * Y held = reverse (-1.0, jam clear), nothing held = stop (0.0).
      */
     private fun updateLoader() {
-        val now = System.nanoTime()
-        val pressed = gamepad1.x
-        val freshPress = pressed && !lastLoaderPress
-        lastLoaderPress = pressed
-
-        if (loaderStroked && now >= loaderMotionEndsAt) {
-            loaderRef.withDevice { it.power = 0.0 }
-            loaderStroked = false
+        val power = when {
+            gamepad1.x -> LOADER_FEED_POWER
+            gamepad1.y -> -LOADER_FEED_POWER
+            else -> 0.0
         }
-        if (freshPress && !loaderStroked && loaderRef.withDevice { it.power = LOADER_FEED_POWER } != null) {
-            loaderStroked = true
-            loaderStrokes++
-            loaderMotionEndsAt = now + (LOADER_STROKE_MS * 1e6).toLong()
-        }
+        loaderPower = power
+        loaderRef.withDevice { it.power = power }
     }
 
     /**
@@ -397,6 +388,18 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun report() {
         telemetry.addText("hubs", hubSummary())
+        // Raw stick fields, one at a time: move ONE stick and watch which value
+        // moves, so a controller that reports its axes in a different order is
+        // visible immediately instead of guessed at.
+        telemetry.addText(
+            "sticks LX LY RX RY",
+            "LX %+.2f LY %+.2f RX %+.2f RY %+.2f".fmt(
+                gamepad1.left_stick_x,
+                gamepad1.left_stick_y,
+                gamepad1.right_stick_x,
+                gamepad1.right_stick_y,
+            ),
+        )
         telemetry.addText("FL FR BL BR", drivePower.joinToString(" ") { "%+.2f".fmt(it) })
         telemetry.addText("wheel t/s", encoderSpeeds())
         telemetry.addText("heading", headingLabel())
@@ -450,7 +453,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
 
     private fun loaderLabel(): String =
         if (!loaderRef.everSeen) "missing"
-        else "${if (loaderStroked) "FEEDING" else "idle"}  strokes $loaderStrokes"
+        else "%+.1f".fmt(loaderPower)
 
     /**
      * Fault totals plus the most recent message. Non-zero here is information,
@@ -521,10 +524,7 @@ class BioBuzzDriveBackup : LinearOpMode() {
             power = 0.0
         }
 
-    private fun loaderServo(): CRServo? =
-        hardwareMap.tryGet(CRServo::class.java, LoaderServoName)?.apply {
-            power = 0.0
-        }
+    private fun loaderServo(): CRServo? = hardwareMap.get(LoaderServoName) as? CRServo
 
     /** Orientation copied from NativeRobot so the heading sign matches the rest of the robot. */
     private fun imuDevice(): IMU? =
