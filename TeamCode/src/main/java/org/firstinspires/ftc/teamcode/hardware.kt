@@ -10,10 +10,10 @@ package org.firstinspires.ftc.teamcode
  *  * [TiltGuard]     — IMU tip-over cutoff
  */
 
+import com.qualcomm.robotcore.hardware.CRServo
 import com.qualcomm.robotcore.hardware.DcMotor
 import com.qualcomm.robotcore.hardware.HardwareMap
 import com.qualcomm.robotcore.hardware.IMU
-import com.qualcomm.robotcore.hardware.Servo
 import org.firstinspires.ftc.robotcore.external.hardware.camera.WebcamName
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit
 // ============================================================================
@@ -112,7 +112,10 @@ object HardwareProbe {
             flywheelLeft = has(DcMotor::class.java, FlywheelLeftMotor),
             flywheelRight = has(DcMotor::class.java, FlywheelRightMotor),
             intakeMotor = has(DcMotor::class.java, IntakeMotor),
-            loaderServo = has(Servo::class.java, LoaderServoName),
+            // The loader is a continuous-rotation servo: probe it as CRServo.
+            // CRServo is not a subtype of Servo, so a Servo probe reports the
+            // loader as missing even though the device is configured.
+            loaderServo = has(CRServo::class.java, LoaderServoName),
         )
     }
 }

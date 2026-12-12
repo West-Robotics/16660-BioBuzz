@@ -6,10 +6,9 @@ and the controller on the Driver Station**, so every branch that touches this
 hardware is wrong in the same way until it is fixed.
 
 **Read the "Verified how" line before you argue with an item.** The loader
-finding is proven. The stick finding's *axis assignment* is proven and its
-*signs* are partly inferred — that distinction is called out where it
-matters, because getting a sign wrong on a drive train sends the robot the
-wrong way at speed.
+finding is proven. The stick finding was corrected on 2026-12-11 after a
+driver test showed the rotated assignment it prescribed drove the robot on
+the wrong axes; the SDK fields carry the physical axes as named.
 
 ---
 
@@ -85,30 +84,30 @@ claim a position model the hardware cannot do.
 
 ---
 
-## Finding 2 — every SDK stick field on this controller carries the wrong axis
+## Finding 2 — drive sticks use the STANDARD SDK axes (corrected 2026-12-11)
 
-**Verified how:** stick-by-stick measurement on the running robot, one axis
-at full deflection at a time. This supersedes an earlier, partly wrong table:
-a first pass inferred the order from behaviour alone and got the *left* stick
-backwards, which shipped a build whose left stick drove instead of strafed —
-the "the sticks are swapped" complaint. Measure one axis at a time.
+**Verified how:** driver test on the running robot, 2026-12-11. An earlier
+version of this section claimed every SDK stick field carried the wrong axis
+and prescribed a rotated assignment (`-left_stick_x` = forward, etc.). That
+table was wrong — it contradicted `BioBuzzTeleOp`, which drives correctly on
+the same controller — and shipping it made the left stick's up/down drive
+laterally and the right stick's left/right drive forward/back. The SDK fields
+carry the physical axes as named, for this controller and any other:
 
-| Stick moved | What the robot did | So that SDK field carries |
-|---|---|---|
-| left stick, left / right | drove **forward / back** | the left stick's horizontal — `right_stick_x` |
-| left stick, up | strafed | the left stick's vertical — `left_stick_x` |
-| right stick, left / right | turned | the right stick's horizontal — `left_stick_y` |
-| right stick, up | **nothing at all** | the right stick's vertical — `right_stick_y` (dead) |
+| SDK field | physical axis |
+|---|---|
+| `left_stick_x`  | left stick, left/right |
+| `left_stick_y`  | left stick, up/down (negative when pushed up) |
+| `right_stick_x` | right stick, left/right |
+| `right_stick_y` | right stick, up/down |
 
-### Drive stick mapping (PS5 controller verified)
-
-The corrected mapping for the physical robot:
+### Drive stick mapping (corrected — identical to BioBuzzTeleOp)
 
 ```kotlin
 // signs follow DriveConfig.mix: +forward, +strafe = right, +turn = right
-val forward = -gamepad1.left_stick_x   // left stick left/right = forward/back
-val strafe = -gamepad1.right_stick_x   // right stick left/right = strafe
-val turn = -gamepad1.left_stick_y      // left stick up/down = turn
+val forward = -gamepad1.left_stick_y   // left stick up/down = forward/back
+val strafe = gamepad1.left_stick_x     // left stick left/right = strafe
+val turn = gamepad1.right_stick_x      // right stick left/right = turn
 ```
 
 ---
@@ -213,11 +212,12 @@ For each branch, in rough order of how much it matters:
 2. **Re-express or delete the positional `LOADER_*` constants** in `globals.kt`
    (and their Rust mirror).
 
-3. **Fix the stick reads** in every drive input using the corrected mapping above:
+3. **Fix the stick reads** in every drive input to the standard SDK axes
+   (same as `BioBuzzTeleOp`):
    ```kotlin
-   val forward = -gamepad1.left_stick_x
-   val strafe = -gamepad1.right_stick_x
-   val turn = -gamepad1.left_stick_y
+   val forward = -gamepad1.left_stick_y
+   val strafe = gamepad1.left_stick_x
+   val turn = gamepad1.right_stick_x
    ```
 
 4. **Fix the flywheel trigger** to use full range (0.0–1.0) mapped to 0–3000 RPM.
