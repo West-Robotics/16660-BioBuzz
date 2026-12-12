@@ -3,21 +3,27 @@ package org.firstinspires.ftc.teamcode.nativeapi;
 import android.content.Context;
 import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
+import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.Gamepad;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.hardware.IMU;
-import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Raw FTC hardware and gamepad boundary for the native engine. */
 public final class NativeRobot {
@@ -35,7 +41,7 @@ public final class NativeRobot {
     private static final String DEAD_WHEEL_PERP = "frontodo";
 
     private static final double FLYWHEEL_ENCODER_CPR = 28.0;
-    private static final double LOADER_HOME_POSITION = 0.0;
+    private static final double LOADER_STOP_POWER = 0.0;
 
     private final Gamepad gamepad;
     private final Context appContext;
@@ -48,15 +54,17 @@ public final class NativeRobot {
     private final DcMotorEx frontRight;
     private final DcMotorEx flywheelLeft;
     private final DcMotorEx flywheelRight;
-    private final DcMotorEx intake;
+    private final DcMotor intake;
     private final DcMotorEx deadWheelPar0;
     private final DcMotorEx deadWheelPar1;
     private final DcMotorEx deadWheelPerp;
-    private final Servo loader;
+    private final CRServo loader;
     private final IMU imu;
 
     private final List<String> inputErrors = new ArrayList<>();
     private final List<String> uiErrors = new ArrayList<>();
+    private ShotModel pendingShotModel;
+    private boolean loaderWriteFault;
 
     public NativeRobot(HardwareMap hardwareMap, Gamepad gamepad) {
         this.gamepad = gamepad;
@@ -77,13 +85,14 @@ public final class NativeRobot {
         frontRight = motor(hardwareMap, FRONT_RIGHT, true, DcMotor.ZeroPowerBehavior.BRAKE);
         flywheelLeft = motor(hardwareMap, FLYWHEEL_LEFT, false, DcMotor.ZeroPowerBehavior.FLOAT);
         flywheelRight = motor(hardwareMap, FLYWHEEL_RIGHT, true, DcMotor.ZeroPowerBehavior.FLOAT);
-        intake = motor(hardwareMap, INTAKE, false, DcMotor.ZeroPowerBehavior.FLOAT);
+        intake = intakeMotor(hardwareMap);
         deadWheelPar0 = deadWheel(hardwareMap, DEAD_WHEEL_PAR0);
         deadWheelPar1 = deadWheel(hardwareMap, DEAD_WHEEL_PAR1);
         deadWheelPerp = deadWheel(hardwareMap, DEAD_WHEEL_PERP);
-        loader = servo(hardwareMap, LOADER);
+        loader = crServo(hardwareMap, LOADER);
         imu = imu(hardwareMap);
         voltageSensor = voltageSensor(hardwareMap);
+        pendingShotModel = loadShotModel();
     }
 
     /** Samples every configured sensor and the driver gamepad into one native input batch. */
@@ -103,6 +112,7 @@ public final class NativeRobot {
                 .add("active", active)
                 .add("stop", stop);
 
+        addShotModel(input);
         addGamepad(input);
         input.add("hw.drive", allPresent(frontLeft, backLeft, backRight, frontRight));
         input.add("hw.drive.fl", frontLeft != null);
@@ -113,7 +123,7 @@ public final class NativeRobot {
         input.add("hw.flyLeft", flywheelLeft != null);
         input.add("hw.flyRight", flywheelRight != null);
         input.add("hw.intake", intake != null);
-        input.add("hw.loader", loader != null);
+        input.add("hw.loader", loaderAvailable());
         input.add("hw.deadWheels", allPresent(deadWheelPar0, deadWheelPar1, deadWheelPerp));
         input.add("hw.deadWheel.par0", deadWheelPar0 != null);
         input.add("hw.deadWheel.par1", deadWheelPar1 != null);
@@ -129,9 +139,11 @@ public final class NativeRobot {
         addImu(input);
         addFlywheel(input, "left", flywheelLeft);
         addFlywheel(input, "right", flywheelRight);
-        addCurrent(input, "intake.current", intake);
+        if (intake instanceof DcMotorEx) {
+            addCurrent(input, "intake.current", (DcMotorEx) intake);
+        }
         addBattery(input);
-        input.add("loader.present", loader != null);
+        input.add("loader.present", loaderAvailable());
         try {
             File external = appContext.getExternalFilesDir(null);
             File base = external != null ? external : appContext.getFilesDir();
@@ -156,7 +168,7 @@ public final class NativeRobot {
 
         final Commands commands;
         try {
-            commands = Commands.from(output, loader != null);
+            commands = Commands.from(output, loaderAvailable());
         } catch (RuntimeException error) {
             reportAdapterError("output decode", error);
             zeroOutputs();
@@ -186,12 +198,9 @@ public final class NativeRobot {
         writeFlywheel("fly.right", flywheelRight, commands.rightFlywheelRpm, commands.rightBrake);
         writePower("intake.power", intake, commands.intakePower);
 
-        if (commands.loaderPosition != null && commands.loaderPresent && loader != null) {
-            try {
-                loader.setPosition(clip(commands.loaderPosition, 0.0, 1.0));
-            } catch (RuntimeException error) {
-                reportAdapterError("loader.position", error);
-            }
+        if (commands.loaderPower != null
+                && (commands.loaderPresent || commands.loaderPower == LOADER_STOP_POWER)) {
+            writeLoaderPower(commands.loaderPower);
         }
     }
 
@@ -208,12 +217,41 @@ public final class NativeRobot {
         writeFlywheel("stop fly.left", flywheelLeft, 0.0, true);
         writeFlywheel("stop fly.right", flywheelRight, 0.0, true);
         writePower("stop intake", intake, 0.0);
-        if (loader != null) {
-            try {
-                loader.setPosition(LOADER_HOME_POSITION);
-            } catch (RuntimeException error) {
-                reportAdapterError("stop loader", error);
+        stopLoader();
+    }
+
+    private boolean loaderAvailable() {
+        return loader != null && !loaderWriteFault;
+    }
+
+    private void writeLoaderPower(double power) {
+        if (loader == null) {
+            return;
+        }
+        double clipped = clip(power, -1.0, 1.0);
+        if (loaderWriteFault && clipped != LOADER_STOP_POWER) {
+            return;
+        }
+        try {
+            loader.setPower(clipped);
+        } catch (RuntimeException error) {
+            loaderWriteFault = true;
+            reportAdapterError("loader.power", error);
+            if (clipped != LOADER_STOP_POWER) {
+                stopLoader();
             }
+        }
+    }
+
+    private void stopLoader() {
+        if (loader == null) {
+            return;
+        }
+        try {
+            loader.setPower(LOADER_STOP_POWER);
+        } catch (RuntimeException error) {
+            loaderWriteFault = true;
+            reportAdapterError("loader.power", error);
         }
     }
 
@@ -232,6 +270,41 @@ public final class NativeRobot {
     void reportAdapterError(String message) {
         inputErrors.add(message);
         uiErrors.add(message);
+    }
+
+    private ShotModel loadShotModel() {
+        try {
+            File external = appContext.getExternalFilesDir(null);
+            File base = external != null ? external : appContext.getFilesDir();
+            File modelFile = new File(new File(base, "nn"), "shot_predictor.json");
+            if (!modelFile.exists()) {
+                return null;
+            }
+
+            StringBuilder text = new StringBuilder();
+            try (InputStreamReader reader = new InputStreamReader(
+                    new FileInputStream(modelFile), StandardCharsets.UTF_8)) {
+                char[] buffer = new char[4096];
+                int count;
+                while ((count = reader.read(buffer)) != -1) {
+                    text.append(buffer, 0, count);
+                }
+            }
+            return ShotModel.from(new JSONObject(text.toString()));
+        } catch (Exception error) {
+            String message = error.getMessage();
+            reportAdapterError("shot model: " + error.getClass().getSimpleName()
+                    + (message == null || message.isEmpty() ? "" : ": " + message));
+            return null;
+        }
+    }
+
+    private void addShotModel(NativeBatch.Builder input) {
+        if (pendingShotModel == null) {
+            return;
+        }
+        pendingShotModel.addTo(input);
+        pendingShotModel = null;
     }
 
     private DcMotorEx motor(
@@ -253,6 +326,22 @@ public final class NativeRobot {
         }
     }
 
+    private DcMotor intakeMotor(HardwareMap hardwareMap) {
+        try {
+            DcMotor motor = hardwareMap.tryGet(DcMotor.class, INTAKE);
+            if (motor != null) {
+                motor.setDirection(DcMotorSimple.Direction.FORWARD);
+                motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+                motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+                motor.setPower(0.0);
+            }
+            return motor;
+        } catch (RuntimeException error) {
+            reportAdapterError("hardware " + INTAKE, error);
+            return null;
+        }
+    }
+
     private DcMotorEx deadWheel(HardwareMap hardwareMap, String name) {
         try {
             DcMotorEx motor = hardwareMap.tryGet(DcMotorEx.class, name);
@@ -267,9 +356,13 @@ public final class NativeRobot {
         }
     }
 
-    private Servo servo(HardwareMap hardwareMap, String name) {
+    private CRServo crServo(HardwareMap hardwareMap, String name) {
         try {
-            return hardwareMap.tryGet(Servo.class, name);
+            CRServo servo = hardwareMap.tryGet(CRServo.class, name);
+            if (servo != null) {
+                servo.setPower(LOADER_STOP_POWER);
+            }
+            return servo;
         } catch (RuntimeException error) {
             reportAdapterError("hardware " + name, error);
             return null;
@@ -313,6 +406,7 @@ public final class NativeRobot {
         input.add("g1.x", gamepad.x);
         input.add("g1.y", gamepad.y);
         input.add("g1.back", gamepad.back);
+        input.add("g1.start", gamepad.start);
         input.add("g1.dpadUp", gamepad.dpad_up);
         input.add("g1.dpadDown", gamepad.dpad_down);
         input.add("g1.dpadLeft", gamepad.dpad_left);
@@ -428,7 +522,7 @@ public final class NativeRobot {
         }
     }
 
-    private void writePower(String key, DcMotorEx motor, double power) {
+    private void writePower(String key, DcMotor motor, double power) {
         if (motor == null) {
             return;
         }
@@ -488,6 +582,88 @@ public final class NativeRobot {
         return Math.max(minimum, Math.min(maximum, value));
     }
 
+    private static final class ShotModel {
+        private final String mean;
+        private final String std;
+        private final List<String> neurons = new ArrayList<>();
+        private final String b2;
+
+        private ShotModel(
+                double[] mean,
+                double[] std,
+                double[][] w1,
+                double[] b1,
+                double[] w2,
+                double b2) {
+            this.mean = record(mean);
+            this.std = record(std);
+            for (int index = 0; index < w1.length; index++) {
+                neurons.add(record(
+                        w1[index][0], w1[index][1], w1[index][2], b1[index], w2[index]));
+            }
+            this.b2 = record(b2);
+        }
+
+        private static ShotModel from(JSONObject json) throws JSONException {
+            double[] mean = vector(json.getJSONArray("mean"), 3);
+            double[] std = vector(json.getJSONArray("std"), 3);
+            JSONArray w1Values = json.getJSONArray("w1");
+            JSONArray b1Values = json.getJSONArray("b1");
+            JSONArray w2Values = json.getJSONArray("w2");
+            int hidden = w1Values.length();
+            if (hidden == 0 || b1Values.length() != hidden || w2Values.length() != hidden) {
+                throw new JSONException("Invalid shot model hidden-layer dimensions");
+            }
+
+            double[][] w1 = new double[hidden][];
+            for (int index = 0; index < hidden; index++) {
+                w1[index] = vector(w1Values.getJSONArray(index), 3);
+            }
+            double[] b1 = vector(b1Values, hidden);
+            double[] w2 = vector(w2Values, hidden);
+            double b2 = finite(json.getDouble("b2"));
+            return new ShotModel(mean, std, w1, b1, w2, b2);
+        }
+
+        private static double[] vector(JSONArray values, int size) throws JSONException {
+            if (values.length() != size) {
+                throw new JSONException("Invalid shot model vector dimension");
+            }
+            double[] vector = new double[size];
+            for (int index = 0; index < size; index++) {
+                vector[index] = finite(values.getDouble(index));
+            }
+            return vector;
+        }
+
+        private static double finite(double value) throws JSONException {
+            if (!Double.isFinite(value)) {
+                throw new JSONException("Shot model values must be finite");
+            }
+            return value;
+        }
+
+        private static String record(double... values) {
+            StringBuilder record = new StringBuilder();
+            for (int index = 0; index < values.length; index++) {
+                if (index > 0) {
+                    record.append('\u001f');
+                }
+                record.append(Double.toString(values[index]));
+            }
+            return record.toString();
+        }
+
+        private void addTo(NativeBatch.Builder input) {
+            input.add("shotModel.mean", mean);
+            input.add("shotModel.std", std);
+            for (String neuron : neurons) {
+                input.add("shotModel.neuron", neuron);
+            }
+            input.add("shotModel.b2", b2);
+        }
+    }
+
     private static final class Commands {
         private double frontLeft;
         private DcMotor.ZeroPowerBehavior driveZeroPower;
@@ -499,7 +675,7 @@ public final class NativeRobot {
         private boolean leftBrake;
         private boolean rightBrake;
         private double intakePower;
-        private Double loaderPosition;
+        private Double loaderPower;
         private boolean loaderPresent;
         private boolean resetImuYaw;
 
@@ -524,8 +700,8 @@ public final class NativeRobot {
             commands.leftBrake = output.getBoolean("fly.leftBrake", true);
             commands.rightBrake = output.getBoolean("fly.rightBrake", true);
             commands.intakePower = output.getDouble("intake.power", 0.0);
-            if (output.get("loader.position") != null) {
-                commands.loaderPosition = output.getDouble("loader.position", LOADER_HOME_POSITION);
+            if (output.get("loader.power") != null) {
+                commands.loaderPower = output.getDouble("loader.power", LOADER_STOP_POWER);
             }
             commands.loaderPresent = output.getBoolean("loader.present", hardwareLoaderPresent);
             commands.resetImuYaw = output.getBoolean("resetImuYaw", false);

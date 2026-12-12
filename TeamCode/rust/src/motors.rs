@@ -16,9 +16,9 @@ use crate::globals::{
     FLYWHEEL_RIGHT_REVERSED, FLYWHEEL_SPEED_TOLERANCE_RPM, FLYWHEEL_SPINUP_SEC,
     FLYWHEEL_STALL_CURRENT_A, FLYWHEEL_STALL_MAX_RPM, FLYWHEEL_STALL_MIN_COMMAND_RPM,
     FLYWHEEL_STALL_SUSTAIN_MS, FLYWHEEL_STALL_TARGET_DELTA_RPM, INTAKE_MOTOR,
-    INTAKE_MOTOR_ENCODER_CPR, INTAKE_MOTOR_MAX_RPM, LOADER_HOME_POSITION, LOADER_RETRACT_MS,
-    LOADER_STROKE_END_POSITION, LOADER_STROKE_MS, PICKUP_BUMP_MAX_MS, PICKUP_BUMP_MIN_MS,
-    PICKUP_CURRENT_BUMP_A, SHOT_DETECT_WINDOW_MS, SHOT_DIP_THRESHOLD_RPM,
+    INTAKE_MOTOR_ENCODER_CPR, INTAKE_MOTOR_MAX_RPM, LOADER_RETRACT_MS, LOADER_RETRACT_POWER,
+    LOADER_STOP_POWER, LOADER_STROKE_MS, LOADER_STROKE_POWER, PICKUP_BUMP_MAX_MS,
+    PICKUP_BUMP_MIN_MS, PICKUP_CURRENT_BUMP_A, SHOT_DETECT_WINDOW_MS, SHOT_DIP_THRESHOLD_RPM,
 };
 
 pub const POSITION_KP: f64 = 8.0;
@@ -41,6 +41,33 @@ pub struct VelocityConstants {
     pub k_p: f64,
     pub k_i: f64,
     pub k_s: f64,
+}
+
+impl VelocityConstants {
+    pub fn yellow_jacket(max_rpm: f64) -> Self {
+        let k_v = 1.0 / max_rpm;
+        Self {
+            k_v,
+            k_p: k_v,
+            k_i: 0.0,
+            k_s: 0.03,
+        }
+    }
+
+    pub fn power(&self, setpoint_rpm: f64, measured_rpm: f64) -> f64 {
+        let static_sign = if setpoint_rpm == 0.0 {
+            0.0
+        } else {
+            setpoint_rpm.signum()
+        };
+        coerce_in(
+            self.k_v * setpoint_rpm
+                + self.k_p * (setpoint_rpm - measured_rpm)
+                + self.k_s * static_sign,
+            -1.0,
+            1.0,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,12 +129,7 @@ impl MotorState {
             max_rpm,
             direction,
             zero_power_behavior,
-            velocity_constants: VelocityConstants {
-                k_v: velocity_k_v,
-                k_p: velocity_k_v,
-                k_i: 0.0,
-                k_s: 0.03,
-            },
+            velocity_constants: VelocityConstants::yellow_jacket(max_rpm),
             position_constants: PositionConstants {
                 k_p: POSITION_KP,
                 k_d: 0.0,
@@ -924,21 +946,21 @@ impl ServoError {
     }
 }
 
-/// Servo writes are fallible because lazy hardware-map lookup may fail.
+/// Continuous-rotation servo writes are fallible because lazy hardware-map lookup may fail.
 pub trait ServoOutput {
-    fn set_position(&mut self, position: f64) -> Result<(), ServoError>;
+    fn set_power(&mut self, power: f64) -> Result<(), ServoError>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServoState {
-    pub position: f64,
+    pub power: f64,
     pub write_error: Option<ServoError>,
 }
 
 impl ServoState {
     pub fn new() -> Self {
         Self {
-            position: 0.0,
+            power: LOADER_STOP_POWER,
             write_error: None,
         }
     }
@@ -951,11 +973,12 @@ impl Default for ServoState {
 }
 
 impl ServoOutput for ServoState {
-    fn set_position(&mut self, position: f64) -> Result<(), ServoError> {
+    fn set_power(&mut self, power: f64) -> Result<(), ServoError> {
+        // Preserve the attempted safe command even when the hardware write fails.
+        self.power = power;
         if let Some(error) = self.write_error.clone() {
             return Err(error);
         }
-        self.position = position;
         Ok(())
     }
 }
@@ -973,6 +996,7 @@ pub struct Loader<S: ServoOutput = ServoState> {
     servo: S,
     live_phase: LoaderPhase,
     motion_end_nanos: i64,
+    home_completed: bool,
     missing: bool,
     stroke_count: i32,
 }
@@ -995,6 +1019,7 @@ impl<S: ServoOutput> Loader<S> {
             servo,
             live_phase: LoaderPhase::Home,
             motion_end_nanos: 0,
+            home_completed: false,
             missing: false,
             stroke_count: 0,
         }
@@ -1020,11 +1045,11 @@ impl<S: ServoOutput> Loader<S> {
         self.stroke_count
     }
 
-    fn touch(&mut self, black_box: &BlackBox, position: f64) -> bool {
+    fn touch(&mut self, black_box: &BlackBox, power: f64) -> bool {
         if self.missing {
             return false;
         }
-        match self.servo.set_position(position) {
+        match self.servo.set_power(power) {
             Ok(()) => true,
             Err(error) => {
                 self.missing = true;
@@ -1042,12 +1067,25 @@ impl<S: ServoOutput> Loader<S> {
     }
 
     pub fn phase_at(&mut self, now_nanos: i64) -> LoaderPhase {
+        self.phase_at_with_black_box(blackbox::global(), now_nanos)
+    }
+
+    pub fn phase_at_with_black_box(&mut self, black_box: &BlackBox, now_nanos: i64) -> LoaderPhase {
         if now_nanos >= self.motion_end_nanos {
-            self.live_phase = match self.live_phase {
-                LoaderPhase::Stroking => LoaderPhase::Stroked,
-                LoaderPhase::Retracting => LoaderPhase::Home,
-                phase => phase,
+            let completed_phase = match self.live_phase {
+                LoaderPhase::Stroking => Some(LoaderPhase::Stroked),
+                LoaderPhase::Retracting => Some(LoaderPhase::Home),
+                LoaderPhase::Home | LoaderPhase::Stroked => None,
             };
+            if let Some(completed_phase) = completed_phase {
+                // A CRServo keeps moving until it receives an explicit stop.
+                if self.touch(black_box, LOADER_STOP_POWER) {
+                    self.live_phase = completed_phase;
+                    if completed_phase == LoaderPhase::Home {
+                        self.home_completed = true;
+                    }
+                }
+            }
         }
         self.live_phase
     }
@@ -1069,7 +1107,15 @@ impl<S: ServoOutput> Loader<S> {
     }
 
     pub fn home_at_with_black_box(&mut self, black_box: &BlackBox, now_nanos: i64) {
-        if !self.touch(black_box, LOADER_HOME_POSITION) {
+        let phase = self.phase_at_with_black_box(black_box, now_nanos);
+        if phase == LoaderPhase::Stroking
+            || phase == LoaderPhase::Retracting
+            || (phase == LoaderPhase::Home && self.home_completed)
+        {
+            // Home neither cancels motion nor restarts after a completed retract.
+            return;
+        }
+        if !self.touch(black_box, LOADER_RETRACT_POWER) {
             return;
         }
         self.live_phase = LoaderPhase::Retracting;
@@ -1085,12 +1131,15 @@ impl<S: ServoOutput> Loader<S> {
     }
 
     pub fn stroke_at_with_black_box(&mut self, black_box: &BlackBox, now_nanos: i64) -> bool {
-        if self.busy_at(now_nanos) || self.phase_at(now_nanos) != LoaderPhase::Home {
+        if self.busy_at(now_nanos)
+            || self.phase_at_with_black_box(black_box, now_nanos) != LoaderPhase::Home
+        {
             return false;
         }
-        if !self.touch(black_box, LOADER_STROKE_END_POSITION) {
+        if !self.touch(black_box, LOADER_STROKE_POWER) {
             return false;
         }
+        self.home_completed = false;
         self.live_phase = LoaderPhase::Stroking;
         self.motion_end_nanos = now_nanos.wrapping_add((LOADER_STROKE_MS * 1e6) as i64);
         self.stroke_count = self.stroke_count.wrapping_add(1);
@@ -1110,10 +1159,12 @@ impl<S: ServoOutput> Loader<S> {
     }
 
     pub fn retract_at_with_black_box(&mut self, black_box: &BlackBox, now_nanos: i64) -> bool {
-        if self.busy_at(now_nanos) || self.phase_at(now_nanos) != LoaderPhase::Stroked {
+        if self.busy_at(now_nanos)
+            || self.phase_at_with_black_box(black_box, now_nanos) != LoaderPhase::Stroked
+        {
             return false;
         }
-        if !self.touch(black_box, LOADER_HOME_POSITION) {
+        if !self.touch(black_box, LOADER_RETRACT_POWER) {
             return false;
         }
         self.live_phase = LoaderPhase::Retracting;
@@ -1432,6 +1483,18 @@ mod tests {
     }
 
     #[test]
+    fn velocity_power_matches_legacy_feedforward_error_and_static_terms() {
+        let constants = VelocityConstants::yellow_jacket(DRIVE_MOTOR_MAX_RPM);
+        close(constants.power(156.0, 156.0), 0.53, 1e-12);
+        close(constants.power(156.0, 100.0), 0.7094871794871795, 1e-12);
+        close(constants.power(-156.0, -156.0), -0.53, 1e-12);
+        close(constants.power(0.0, 100.0), -100.0 / 312.0, 1e-12);
+        assert_eq!(constants.power(312.0, 0.0), 1.0);
+        assert_eq!(constants.power(-312.0, 0.0), -1.0);
+        assert!(constants.power(f64::NAN, 0.0).is_nan());
+    }
+
+    #[test]
     fn mecanum_moves_and_teleop_keep_original_signs() {
         let mut drive = Drivetrain::new();
         drive.drive_right(10.0, 1.0);
@@ -1565,25 +1628,105 @@ mod tests {
         flywheel.fly_wheel_left.as_ref().expect("left").command
     }
 
+    #[derive(Debug, Default)]
+    struct RecordingServo {
+        writes: Vec<f64>,
+    }
+
+    impl ServoOutput for RecordingServo {
+        fn set_power(&mut self, power: f64) -> Result<(), ServoError> {
+            self.writes.push(power);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn loader_requires_complete_stroke_retract_cycle() {
-        let mut loader = Loader::new();
+    fn loader_writes_power_and_stops_at_both_deadlines() {
+        let mut loader = Loader::with_servo(RecordingServo::default());
         assert!(loader.stroke_at(0));
         assert_eq!(loader.stroke_count(), 1);
-        assert_eq!(loader.servo().position, LOADER_STROKE_END_POSITION);
+        assert_eq!(loader.servo().writes, [LOADER_STROKE_POWER]);
         assert!(!loader.stroke_at(1));
         assert!(loader.busy_at((LOADER_STROKE_MS * 1e6) as i64 - 1));
         assert!(!loader.retract_at((LOADER_STROKE_MS * 1e6) as i64 - 1));
+
         let stroked_at = (LOADER_STROKE_MS * 1e6) as i64;
         assert_eq!(loader.phase_at(stroked_at), LoaderPhase::Stroked);
+        assert_eq!(
+            loader.servo().writes,
+            [LOADER_STROKE_POWER, LOADER_STOP_POWER]
+        );
         assert!(loader.retract_at(stroked_at));
+        assert_eq!(
+            loader.servo().writes,
+            [LOADER_STROKE_POWER, LOADER_STOP_POWER, LOADER_RETRACT_POWER]
+        );
         assert!(!loader.retract_at(stroked_at + 1));
+
         let home_at = stroked_at + (LOADER_RETRACT_MS * 1e6) as i64;
         assert_eq!(loader.phase_at(home_at), LoaderPhase::Home);
+        assert_eq!(
+            loader.servo().writes,
+            [
+                LOADER_STROKE_POWER,
+                LOADER_STOP_POWER,
+                LOADER_RETRACT_POWER,
+                LOADER_STOP_POWER
+            ]
+        );
         assert!(loader.stroke_at(home_at));
         assert_eq!(loader.stroke_count(), 2);
         loader.reset_count();
         assert_eq!(loader.stroke_count(), 0);
+    }
+
+    #[test]
+    fn loader_home_retracts_for_the_configured_duration_then_stops() {
+        let mut loader = Loader::with_servo(RecordingServo::default());
+        loader.home_at(0);
+        assert_eq!(loader.phase_at(0), LoaderPhase::Retracting);
+        assert_eq!(loader.servo().writes, [LOADER_RETRACT_POWER]);
+
+        let home_at = (LOADER_RETRACT_MS * 1e6) as i64;
+        loader.home_at(home_at / 2);
+        assert_eq!(loader.phase_at(home_at - 1), LoaderPhase::Retracting);
+        assert_eq!(loader.servo().writes, [LOADER_RETRACT_POWER]);
+
+        // Match Runtime's phase poll followed by a sustained Home command.
+        assert_eq!(loader.phase_at(home_at), LoaderPhase::Home);
+        loader.home_at(home_at);
+        assert_eq!(loader.phase_at(home_at), LoaderPhase::Home);
+        assert_eq!(
+            loader.servo().writes,
+            [LOADER_RETRACT_POWER, LOADER_STOP_POWER]
+        );
+
+        let later = home_at + 1_000_000;
+        assert_eq!(loader.phase_at(later), LoaderPhase::Home);
+        loader.home_at(later);
+        assert_eq!(loader.phase_at(later), LoaderPhase::Home);
+        assert_eq!(
+            loader.servo().writes,
+            [LOADER_RETRACT_POWER, LOADER_STOP_POWER]
+        );
+    }
+
+    #[test]
+    fn loader_home_cannot_cancel_an_active_stroke() {
+        let mut loader = Loader::with_servo(RecordingServo::default());
+        assert!(loader.stroke_at(0));
+        let stroked_at = (LOADER_STROKE_MS * 1e6) as i64;
+
+        loader.home_at(1);
+        loader.home_at(stroked_at - 1);
+        assert_eq!(loader.phase_at(stroked_at - 1), LoaderPhase::Stroking);
+        assert_eq!(loader.servo().writes, [LOADER_STROKE_POWER]);
+
+        assert_eq!(loader.phase_at(stroked_at), LoaderPhase::Stroked);
+        assert_eq!(
+            loader.servo().writes,
+            [LOADER_STROKE_POWER, LOADER_STOP_POWER]
+        );
     }
 
     #[test]
@@ -1597,6 +1740,37 @@ mod tests {
         assert_eq!(loader.live_phase, LoaderPhase::Home);
         loader.servo_mut().write_error = None;
         assert!(!loader.stroke_at(1_000_000_000));
+    }
+
+    #[test]
+    fn failed_deadline_stops_cache_zero_and_latch_safe_behavior() {
+        for phase in [LoaderPhase::Stroking, LoaderPhase::Retracting] {
+            let mut loader = Loader::new();
+            let deadline = match phase {
+                LoaderPhase::Stroking => {
+                    assert!(loader.stroke_at(0));
+                    (LOADER_STROKE_MS * 1e6) as i64
+                }
+                LoaderPhase::Retracting => {
+                    loader.home_at(0);
+                    (LOADER_RETRACT_MS * 1e6) as i64
+                }
+                LoaderPhase::Home | LoaderPhase::Stroked => unreachable!(),
+            };
+            loader.servo_mut().write_error = Some(ServoError::new("stop write failed"));
+
+            assert_eq!(loader.phase_at(deadline), phase);
+            assert_eq!(loader.servo().power, LOADER_STOP_POWER);
+            assert!(loader.missing());
+            assert!(!loader.available());
+
+            // Clearing the mock error must not permit another motion command.
+            loader.servo_mut().write_error = None;
+            loader.home_at(deadline + 1);
+            assert!(!loader.stroke_at(deadline + 2));
+            assert!(!loader.retract_at(deadline + 3));
+            assert_eq!(loader.servo().power, LOADER_STOP_POWER);
+        }
     }
 
     #[test]

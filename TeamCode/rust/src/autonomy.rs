@@ -350,6 +350,10 @@ impl WorldModel {
 
             if let Some(index) = best_index {
                 let track = &mut self.tracks[index];
+                if capture_nanos <= track.last_seen_nanos {
+                    used.insert(track.id);
+                    continue;
+                }
                 let compensated = if current_pose.is_some() && lag_sec > 0.0 {
                     if track.is_ball {
                         ball_physics::roll_with_default_deceleration(
@@ -1215,6 +1219,42 @@ mod tests {
         assert!((track.field_x_cm - 100.0).abs() < 1e-9);
         assert_eq!(track.last_seen_nanos, 1_000_000_000);
         assert_eq!(track.last_predict_nanos, 1_100_000_000);
+    }
+
+    #[test]
+    fn duplicate_capture_is_not_fused_as_a_new_observation() {
+        let mut world = WorldModel::new();
+        let sighting = Sighting {
+            capture_time_nanos: 1_000_000_000,
+            ..ball(100.0, 0.0)
+        };
+        world.update(
+            std::slice::from_ref(&sighting),
+            None,
+            None,
+            0.0,
+            1_000_000_000,
+        );
+        let initial_confidence = world.balls()[0].confidence;
+
+        world.update(
+            std::slice::from_ref(&sighting),
+            None,
+            None,
+            0.0,
+            1_020_000_000,
+        );
+        let track = world.balls().remove(0);
+        assert_eq!(track.observation_count, 1);
+        assert_eq!(track.last_seen_nanos, 1_000_000_000);
+        assert!(track.confidence < initial_confidence);
+
+        let newer = Sighting {
+            capture_time_nanos: 1_020_000_000,
+            ..sighting
+        };
+        world.update(&[newer], None, None, 0.0, 1_020_000_000);
+        assert_eq!(world.balls()[0].observation_count, 2);
     }
 
     #[test]

@@ -3,9 +3,9 @@
 #[cfg(feature = "android")]
 mod android;
 pub mod autonomy;
-pub mod batch;
 pub mod ball_physics;
 pub mod ball_track_filter;
+pub mod batch;
 pub mod blackbox;
 pub mod control_frame;
 pub mod cpu_profiler;
@@ -32,3 +32,4 @@ pub mod self_play_behaviors;
 pub mod telemetry_text;
 pub mod terminal_pickup_controller;
 pub mod vision;
+pub mod vision_guidance;

@@ -13,6 +13,7 @@ pub mod kinematics;
 pub mod localizer;
 pub mod mecanum_drive;
 pub mod messages;
+pub mod visual_pose_corrector;
 
 pub use drawing::*;
 pub use geometry::*;
@@ -20,3 +21,4 @@ pub use kinematics::*;
 pub use localizer::*;
 pub use mecanum_drive::*;
 pub use messages::*;
+pub use visual_pose_corrector::*;

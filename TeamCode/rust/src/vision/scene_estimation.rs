@@ -455,16 +455,11 @@ impl LandmarkTracker {
         landmark: &mut LandmarkState,
         pose: Pose2d,
     ) {
-        let (origin, direction) = pixel_to_world_ray(
-            calibration,
-            landmark.center_x,
-            landmark.center_y,
-            pose,
-        );
-        landmark.world_observations.push_back(WorldObservation {
-            origin,
-            direction,
-        });
+        let (origin, direction) =
+            pixel_to_world_ray(calibration, landmark.center_x, landmark.center_y, pose);
+        landmark
+            .world_observations
+            .push_back(WorldObservation { origin, direction });
         while landmark.world_observations.len() > VisionTuning::WORLD_MAP_MAX_OBSERVATIONS {
             landmark.world_observations.pop_front();
         }
@@ -473,8 +468,7 @@ impl LandmarkTracker {
         }
         let first = landmark.world_observations.front().expect("checked length");
         let last = landmark.world_observations.back().expect("checked length");
-        let baseline = (last.origin[0] - first.origin[0])
-            .hypot(last.origin[1] - first.origin[1]);
+        let baseline = (last.origin[0] - first.origin[0]).hypot(last.origin[1] - first.origin[1]);
         if baseline < VisionTuning::WORLD_MAP_MIN_BASELINE_IN {
             return;
         }
@@ -532,7 +526,11 @@ fn pixel_to_world_ray(
         dx * cos_roll + dy * sin_roll,
         -dx * sin_roll + dy * cos_roll,
     );
-    let camera = [dx / intrinsics.focal_length_px, dy / intrinsics.focal_length_px, 1.0];
+    let camera = [
+        dx / intrinsics.focal_length_px,
+        dy / intrinsics.focal_length_px,
+        1.0,
+    ];
     // Neutral mount: camera optical +z -> robot +x, image right -> -y,
     // image down -> -z.
     let neutral = [camera[2], -camera[0], -camera[1]];
@@ -668,7 +666,10 @@ mod tests {
         let estimator = VisualMotionEstimator::new(calibration.clone());
         let theta = 0.02_f64;
         let (sin_theta, cos_theta) = theta.sin_cos();
-        let (cx, cy) = (calibration.intrinsics.center_x, calibration.intrinsics.center_y);
+        let (cx, cy) = (
+            calibration.intrinsics.center_x,
+            calibration.intrinsics.center_y,
+        );
         let scene = SceneMotion {
             ok: true,
             theta_rad: theta,
@@ -729,6 +730,11 @@ mod tests {
         assert!(tracker.snapshot().len() <= VisionTuning::LANDMARK_MAX);
         assert!(tracker.mature_count() > 0);
         tracker.update(&[], None);
-        assert!(tracker.snapshot().iter().all(|landmark| landmark.feature_count == 0));
+        assert!(
+            tracker
+                .snapshot()
+                .iter()
+                .all(|landmark| landmark.feature_count == 0)
+        );
     }
 }

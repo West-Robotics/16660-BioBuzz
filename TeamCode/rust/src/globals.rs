@@ -35,6 +35,7 @@ pub const DRIVE_MOTOR_ENCODER_CPR: f64 = drivetrain_spec::DRIVE_TICKS_PER_WHEEL_
 pub const FLYWHEEL_LEFT_REVERSED: bool = false;
 pub const FLYWHEEL_RIGHT_REVERSED: bool = true;
 pub const FLYWHEEL_MOTOR_MAX_RPM: f64 = 6000.0;
+pub const FLYWHEEL_TELEOP_MAX_RPM: f64 = 3000.0;
 pub const FLYWHEEL_MOTOR_ENCODER_CPR: f64 = 28.0;
 
 pub const INTAKE_MOTOR_MAX_RPM: f64 = 2500.0;
@@ -57,8 +58,10 @@ pub const FLYWHEEL_STALL_SUSTAIN_MS: f64 = 750.0;
 pub const FLYWHEEL_STALL_TARGET_DELTA_RPM: f64 = 250.0;
 pub const FLYWHEEL_FEED_TIME_MS: f64 = 1200.0;
 
-pub const LOADER_HOME_POSITION: f64 = 0.0;
-pub const LOADER_STROKE_END_POSITION: f64 = 1.0;
+/// Positive power strokes the loader counterclockwise from the servo perspective.
+pub const LOADER_STROKE_POWER: f64 = 1.0;
+pub const LOADER_STOP_POWER: f64 = 0.0;
+pub const LOADER_RETRACT_POWER: f64 = -1.0;
 pub const LOADER_STROKE_MS: f64 = 800.0;
 pub const LOADER_RETRACT_MS: f64 = 600.0;
 

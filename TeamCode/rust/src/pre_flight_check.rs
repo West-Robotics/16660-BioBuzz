@@ -8,6 +8,7 @@
 //! Integration: instantiate `PreflightCheck::new()`, feed it `PreflightInput`
 //! each tick, and apply the resulting `PreflightOutput` to hardware/telemetry.
 
+use crate::globals::{LOADER_RETRACT_MS, LOADER_RETRACT_POWER, LOADER_STOP_POWER};
 use crate::hardware::{BlackBoxEvent, BlackBoxValue, HardwareProbeReport, PerDeviceProbeReport};
 
 /// Drive motor name constants (must match hardware config).
@@ -39,7 +40,6 @@ pub const FLYWHEEL_TEST_POLL_MS: i64 = 30;
 pub const BATTERY_MIN_VOLTS: f64 = 12.0;
 pub const ENCODER_MOTION_TIMEOUT_MS: i64 = 12_000;
 pub const ENCODER_MOTION_MIN_TICKS: i64 = 30;
-pub const LOADER_HOME_POSITION: f64 = 0.0;
 
 /// Single check result with pass/warn/fail status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +164,7 @@ pub struct PreflightLoaderReading {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PreflightLoaderCommand {
-    Home { position: f64 },
+    Home { power: f64 },
 }
 
 /// Input state for one pre-flight check tick.
@@ -303,6 +303,8 @@ pub struct PreflightCheck {
     encoder_motion_start_positions: [i32; 4],
     flywheel_test_deadline_nanos: Option<i64>,
     loader_home_commanded: bool,
+    loader_home_deadline_nanos: Option<i64>,
+    loader_stop_confirmation_pending: bool,
 }
 
 /// Current state of the pre-flight check state machine.
@@ -332,6 +334,8 @@ impl PreflightCheck {
             encoder_motion_start_positions: [0; 4],
             flywheel_test_deadline_nanos: None,
             loader_home_commanded: false,
+            loader_home_deadline_nanos: None,
+            loader_stop_confirmation_pending: false,
         }
     }
 
@@ -356,11 +360,18 @@ impl PreflightCheck {
         if input.stop_requested {
             let stop_flywheel = self.phase == PreflightPhase::CheckingFlywheels
                 && self.flywheel_test_deadline_nanos.is_some();
+            let stop_loader =
+                self.loader_home_deadline_nanos.is_some() || self.loader_stop_confirmation_pending;
             self.phase = PreflightPhase::Complete;
             self.flywheel_test_deadline_nanos = None;
+            self.loader_home_deadline_nanos = None;
+            self.loader_stop_confirmation_pending = false;
             return PreflightOutput {
                 flywheel_command: stop_flywheel
                     .then_some(PreflightFlywheelCommand::StopAndPoll { break_motor: true }),
+                loader_command: stop_loader.then_some(PreflightLoaderCommand::Home {
+                    power: LOADER_STOP_POWER,
+                }),
                 done: true,
                 ready: false,
                 ..Default::default()
@@ -745,30 +756,73 @@ impl PreflightCheck {
             }
         }
 
-        if !input.hardware.loader_servo {
+        // A write fault also clears hardware presence in the Java adapter, so
+        // consume the explicit error before classifying the loader as missing.
+        if let Some(error) = input.loader.error.take() {
+            self.loader_home_deadline_nanos = None;
+            self.loader_stop_confirmation_pending = false;
+            output.loader_command = Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER,
+            });
+            self.results
+                .push(CheckResult::fail("Loader", format!("error: {error}")));
+        } else if !input.hardware.loader_servo {
+            let stop_needed = self.loader_home_deadline_nanos.take().is_some()
+                || self.loader_stop_confirmation_pending;
+            self.loader_stop_confirmation_pending = false;
+            if stop_needed {
+                output.loader_command = Some(PreflightLoaderCommand::Home {
+                    power: LOADER_STOP_POWER,
+                });
+            }
             self.results.push(CheckResult::warn(
                 "Loader",
                 "not configured — the robot can spin up but cannot feed balls",
             ));
         } else if !self.loader_home_commanded {
             self.loader_home_commanded = true;
+            self.loader_home_deadline_nanos =
+                Some(input.now_nanos + (LOADER_RETRACT_MS * 1e6) as i64);
             output.loader_command = Some(PreflightLoaderCommand::Home {
-                position: LOADER_HOME_POSITION,
+                power: LOADER_RETRACT_POWER,
             });
             output.sleep_ms = 5;
             return output;
-        } else if let Some(error) = input.loader.error.take() {
-            self.results
-                .push(CheckResult::fail("Loader", format!("error: {error}")));
         } else if !input.loader.home_attempted {
+            self.loader_home_deadline_nanos = None;
+            self.loader_stop_confirmation_pending = false;
+            output.loader_command = Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER,
+            });
             self.results.push(CheckResult::warn(
                 "Loader",
-                "home command not confirmed — loader position unverified",
+                "retract command not confirmed — loader motion unverified",
             ));
-        } else {
+        } else if self.loader_stop_confirmation_pending {
+            self.loader_stop_confirmation_pending = false;
             self.results.push(CheckResult::pass(
                 "Loader",
-                format!("configured, homed to {LOADER_HOME_POSITION}"),
+                format!("configured, retracted for {LOADER_RETRACT_MS} ms and stopped"),
+            ));
+        } else if let Some(deadline) = self.loader_home_deadline_nanos {
+            if input.now_nanos < deadline {
+                output.loader_command = Some(PreflightLoaderCommand::Home {
+                    power: LOADER_RETRACT_POWER,
+                });
+                output.sleep_ms = 5;
+                return output;
+            }
+            self.loader_home_deadline_nanos = None;
+            self.loader_stop_confirmation_pending = true;
+            output.loader_command = Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER,
+            });
+            output.sleep_ms = 5;
+            return output;
+        } else {
+            self.results.push(CheckResult::warn(
+                "Loader",
+                "stop not confirmed — loader motion unverified",
             ));
         }
 
@@ -908,6 +962,8 @@ impl PreflightCheck {
         self.encoder_motion_start_positions = [0; 4];
         self.flywheel_test_deadline_nanos = None;
         self.loader_home_commanded = false;
+        self.loader_home_deadline_nanos = None;
+        self.loader_stop_confirmation_pending = false;
     }
 }
 
@@ -1040,7 +1096,7 @@ mod tests {
 
         // Run through the full cycle
         let mut done = false;
-        for _ in 0..30 {
+        for _ in 0..100 {
             let output = check.update(&mut input);
             if output.done {
                 done = true;
@@ -1073,7 +1129,7 @@ mod tests {
         input.now_nanos = 0;
 
         // Run through phases
-        for iteration in 0..50 {
+        for iteration in 0..100 {
             let output = check.update(&mut input);
             if output.done {
                 assert!(output.ready, "Should be ready with all hardware present");
@@ -1105,7 +1161,7 @@ mod tests {
         input.battery_volts = 0.0; // Unreadable
         input.started = true;
 
-        for _ in 0..30 {
+        for _ in 0..100 {
             let output = check.update(&mut input);
             if output.done {
                 // Should have a warning for battery
@@ -1119,6 +1175,7 @@ mod tests {
                 );
                 break;
             }
+            input.now_nanos += 10_000_000;
         }
     }
 
@@ -1128,7 +1185,7 @@ mod tests {
         let mut input = basic_input(0, false);
         input.started = true;
 
-        for _ in 0..30 {
+        for _ in 0..100 {
             let output = check.update(&mut input);
             if output.done {
                 assert!(
@@ -1139,6 +1196,7 @@ mod tests {
                 );
                 break;
             }
+            input.now_nanos += 10_000_000;
         }
     }
 
@@ -1149,13 +1207,14 @@ mod tests {
         input.battery_volts = 10.0; // Below minimum 12.0V
         input.started = true;
 
-        for _ in 0..30 {
+        for _ in 0..100 {
             let output = check.update(&mut input);
             if output.done {
                 assert!(!output.ready);
                 assert!(output.fail_count > 0);
                 break;
             }
+            input.now_nanos += 10_000_000;
         }
     }
 
@@ -1286,13 +1345,18 @@ mod tests {
         assert_eq!(
             output.loader_command,
             Some(PreflightLoaderCommand::Home {
-                position: LOADER_HOME_POSITION
+                power: LOADER_RETRACT_POWER
             })
         );
         assert!(check.results().iter().all(|r| r.name != "Loader"));
 
         let output = check.update(&mut input);
-        assert_eq!(output.loader_command, None);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER
+            })
+        );
         assert_eq!(check.results().last().unwrap().name, "Loader");
         assert_eq!(check.results().last().unwrap().status, CheckStatus::Warn);
         assert_eq!(
@@ -1317,6 +1381,107 @@ mod tests {
                 .unwrap()
                 .detail
                 .contains("servo disconnected")
+        );
+    }
+
+    #[test]
+    fn loader_home_retracts_for_the_full_duration_then_stops() {
+        let mut check = PreflightCheck::new();
+        check.phase = PreflightPhase::CheckingIntakeAndLoader;
+        let mut input = basic_input(0, true);
+        input.loader.home_attempted = false;
+
+        let output = check.update(&mut input);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_RETRACT_POWER
+            })
+        );
+        input.loader.home_attempted = true;
+        let deadline = (LOADER_RETRACT_MS * 1e6) as i64;
+
+        input.now_nanos = deadline - 1;
+        let output = check.update(&mut input);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_RETRACT_POWER
+            })
+        );
+        assert_eq!(check.phase(), PreflightPhase::CheckingIntakeAndLoader);
+
+        input.now_nanos = deadline;
+        let output = check.update(&mut input);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER
+            })
+        );
+        assert_eq!(check.phase(), PreflightPhase::CheckingIntakeAndLoader);
+        assert!(check.results().iter().all(|r| r.name != "Loader"));
+
+        input.now_nanos = deadline + 1;
+        let output = check.update(&mut input);
+        assert_eq!(output.loader_command, None);
+        assert_eq!(check.phase(), PreflightPhase::CheckingCameras);
+        let result = check.results().last().unwrap();
+        assert_eq!(result.name, "Loader");
+        assert_eq!(result.status, CheckStatus::Pass);
+        assert!(result.detail.contains("600 ms"));
+    }
+
+    #[test]
+    fn loader_stop_error_arriving_next_tick_fails_instead_of_passing() {
+        let mut check = PreflightCheck::new();
+        check.phase = PreflightPhase::CheckingIntakeAndLoader;
+        let mut input = basic_input(0, true);
+        check.update(&mut input);
+
+        let deadline = (LOADER_RETRACT_MS * 1e6) as i64;
+        input.now_nanos = deadline;
+        let output = check.update(&mut input);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER
+            })
+        );
+        assert!(check.results().iter().all(|r| r.name != "Loader"));
+
+        input.now_nanos = deadline + 1;
+        input.hardware.loader_servo = false;
+        input.loader.error = Some("loader.power: stop write failed".to_owned());
+        let output = check.update(&mut input);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER
+            })
+        );
+        assert_eq!(check.phase(), PreflightPhase::CheckingCameras);
+        let result = check.results().last().unwrap();
+        assert_eq!(result.name, "Loader");
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(result.detail.contains("stop write failed"));
+    }
+
+    #[test]
+    fn stop_request_stops_an_active_loader_home() {
+        let mut check = PreflightCheck::new();
+        check.phase = PreflightPhase::CheckingIntakeAndLoader;
+        let mut input = basic_input(0, true);
+        check.update(&mut input);
+
+        input.stop_requested = true;
+        let output = check.update(&mut input);
+        assert!(output.done);
+        assert_eq!(
+            output.loader_command,
+            Some(PreflightLoaderCommand::Home {
+                power: LOADER_STOP_POWER
+            })
         );
     }
 

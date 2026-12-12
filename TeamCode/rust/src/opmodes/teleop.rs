@@ -34,6 +34,7 @@ pub struct Gamepad {
     pub x: bool,
     pub y: bool,
     pub back: bool,
+    pub start: bool,
     pub dpad_up: bool,
     pub dpad_left: bool,
     pub dpad_right: bool,
@@ -348,6 +349,7 @@ pub struct TeleOpOutput {
     pub stop_flywheel: bool,
     pub update_flywheel: bool,
     pub reset_flywheel_stall: bool,
+    pub reset_imu_yaw: bool,
     pub loader: LoaderCommand,
     pub arm_shot_detector: bool,
     pub idle_shot_detector: bool,
@@ -382,6 +384,7 @@ impl Default for TeleOpOutput {
             stop_flywheel: false,
             update_flywheel: false,
             reset_flywheel_stall: false,
+            reset_imu_yaw: false,
             loader: LoaderCommand::Hold,
             arm_shot_detector: false,
             idle_shot_detector: false,
@@ -498,6 +501,10 @@ pub struct BioBuzzTeleOp {
     last_jj_toggle: bool,
     last_stall_reset: bool,
     last_preview_toggle: bool,
+    last_intake_toggle: bool,
+    last_loader_fire: bool,
+    last_imu_reset: bool,
+    intake_toggled: bool,
     last_left_stick_button: bool,
     last_right_stick_button: bool,
     anchor_budget: BoundedIntervention,
@@ -532,6 +539,10 @@ impl BioBuzzTeleOp {
             last_jj_toggle: false,
             last_stall_reset: false,
             last_preview_toggle: false,
+            last_intake_toggle: false,
+            last_loader_fire: false,
+            last_imu_reset: false,
+            intake_toggled: false,
             last_left_stick_button: false,
             last_right_stick_button: false,
             anchor_budget: BoundedIntervention::new((globals::ANCHOR_MAX_MS * 1e6) as i64),
@@ -625,7 +636,7 @@ impl BioBuzzTeleOp {
         &mut self,
         input: &TeleOpInput,
         world: &mut W,
-        shot: &mut S,
+        _shot: &mut S,
     ) -> TeleOpOutput {
         if input.stop_requested || !input.op_mode_is_active {
             return self.stop();
@@ -646,6 +657,16 @@ impl BioBuzzTeleOp {
             output.reset_flywheel_stall = true;
         }
         self.last_stall_reset = pad.back;
+        if pad.right_bumper && !self.last_intake_toggle {
+            self.intake_toggled = !self.intake_toggled;
+        }
+        self.last_intake_toggle = pad.right_bumper;
+        let loader_fire = pad.x && !self.last_loader_fire;
+        self.last_loader_fire = pad.x;
+        if pad.start && !self.last_imu_reset {
+            output.reset_imu_yaw = true;
+        }
+        self.last_imu_reset = pad.start;
         if pad.left_stick_button && !self.last_left_stick_button {
             self.field_centric = !self.field_centric;
         }
@@ -682,7 +703,7 @@ impl BioBuzzTeleOp {
             world.update(&input.sightings, x_cm, y_cm, heading, now);
             world.update_hive(input.hive_target.as_ref(), x_cm, y_cm, heading, now);
         }
-        output.set_april_tags_enabled = Some(pad.right_bumper);
+        output.set_april_tags_enabled = Some(input.hardware.vision());
         output.publish_overlay = input.hardware.vision();
         output.overlay_target = input.hive_target.clone();
 
@@ -694,39 +715,14 @@ impl BioBuzzTeleOp {
                 drive.strafe = raw.forward * sin + raw.strafe * cos;
             }
         }
-        let align_assist = pad.right_bumper && input.hardware.vision();
-        if align_assist {
-            let (forward, turn) = hive_scoring::range_correction(input.hive_target.as_ref());
-            drive.forward = coerce(drive.forward + forward, -1.0, 1.0);
-            drive.turn = coerce(drive.turn + turn, -1.0, 1.0);
-        }
-
-        let manual_fire = pad.right_trigger > 0.3;
-        let assist_fire = align_assist
-            && hive_scoring::zone_of(input.hive_target.as_ref()) == ScoringZone::Aligned;
-        let base_rpm = input
-            .hive_target
-            .as_ref()
-            .map(|target| self.shooter.rpm_for_distance(target.distance_cm))
-            .unwrap_or(globals::FLYWHEEL_MOTOR_MAX_RPM);
         let shooting_rpm = if input.flywheel.any_motor() {
-            shot.adjust_rpm(
-                base_rpm,
-                input
-                    .hive_target
-                    .as_ref()
-                    .map(|target| target.distance_cm)
-                    .unwrap_or(0.0),
-                "teleop",
-            )
+            coerce(pad.right_trigger, 0.0, 1.0) * globals::FLYWHEEL_TELEOP_MAX_RPM
         } else {
             0.0
         };
         if input.flywheel.any_motor() {
-            if manual_fire || assist_fire {
+            if shooting_rpm > 0.0 {
                 output.flywheel_rpm = Some(shooting_rpm);
-            } else if globals::FLYWHEEL_PRIME_ENABLED {
-                output.flywheel_rpm = Some(globals::FLYWHEEL_PRIME_RPM);
             } else {
                 output.stop_flywheel = true;
             }
@@ -734,18 +730,14 @@ impl BioBuzzTeleOp {
         let ready_to_fire = input.flywheel.at_speed(shooting_rpm);
         output.intake = if !input.hardware.intake_motor {
             IntakeCommand::Hold
-        } else if pad.a {
+        } else if self.intake_toggled {
             IntakeCommand::Spin(1.0)
-        } else if pad.b {
-            IntakeCommand::Spin(-1.0)
         } else {
             IntakeCommand::Stop
         };
 
-        let want_stroke = input.loader.available
-            && (manual_fire || assist_fire)
-            && (pad.x || assist_fire)
-            && ready_to_fire
+        let want_stroke = loader_fire
+            && input.loader.available
             && !input.loader.busy
             && input.loader.phase == LoaderPhase::Home;
         if want_stroke {
@@ -755,10 +747,7 @@ impl BioBuzzTeleOp {
                 "fire_start",
                 vec![
                     ("rpm", LogValue::Float(shooting_rpm)),
-                    (
-                        "source",
-                        LogValue::Text(if pad.x { "manual" } else { "assist" }.to_owned()),
-                    ),
+                    ("source", LogValue::Text("manual".to_owned())),
                     (
                         "hiveCm",
                         input
@@ -1118,7 +1107,6 @@ impl BioBuzzTeleOp {
                 notices,
                 shooting_rpm,
                 ready_to_fire,
-                align_assist,
                 tipping,
                 anchor_paused,
                 pose_hold_paused,
@@ -1224,7 +1212,8 @@ impl BioBuzzTeleOp {
 impl BioBuzzTeleOp {
     fn init_telemetry(&self, input: &TeleOpInput) -> Vec<Telemetry> {
         let mut lines = vec![
-            Telemetry::line("BioBuzz TeleOp: LB=capture assist  RB=shoot assist"),
+            Telemetry::line("BioBuzz TeleOp: LB=capture  R1=intake toggle  RT=0-3000 RPM"),
+            Telemetry::line("X=loader stroke  START=reset IMU yaw"),
             Telemetry::line("D-pad UP: toggle full camera preview (off = maximum FPS)"),
             Telemetry::text(
                 "Cameras",
@@ -1250,7 +1239,6 @@ impl BioBuzzTeleOp {
         notices: Vec<String>,
         shooting_rpm: f64,
         ready_to_fire: bool,
-        align_assist: bool,
         tipping: bool,
         anchor_paused: bool,
         pose_hold_paused: bool,
@@ -1305,6 +1293,9 @@ impl BioBuzzTeleOp {
                 "POSE HOLD PAUSED — release and move sticks to re-arm",
             ));
         }
+        lines.push(Telemetry::line(
+            "Controls: R1 intake toggle | RT flywheel 0-3000 RPM | X loader | START IMU reset",
+        ));
         lines.push(Telemetry::text(
             "LOADER",
             format!("{} strokes fired", input.loader.stroke_count),
@@ -1339,8 +1330,6 @@ impl BioBuzzTeleOp {
             "Assists",
             if !input.hardware.vision() {
                 "OFF (manual only)".to_owned()
-            } else if align_assist {
-                "SHOOT".to_owned()
             } else if input.gamepad1.left_bumper {
                 "CAPTURE".to_owned()
             } else {
@@ -1699,24 +1688,163 @@ mod tests {
     }
 
     #[test]
-    fn aligned_shoot_assist_auto_strokes_without_x() {
+    fn trigger_is_analog_and_clamped_to_teleop_rpm_limit() {
+        let mut op = started();
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(5_000.0);
+        let mut input = full_input();
+        input.hive_target = Some(HiveTarget {
+            distance_cm: 25.0,
+            ..HiveTarget::default()
+        });
+        input.gamepad1.right_trigger = 0.5;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.flywheel_rpm, Some(1_500.0));
+        assert!(!output.stop_flywheel);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_trigger = 1.0;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.flywheel_rpm, Some(3_000.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_trigger = 1.5;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.flywheel_rpm, Some(3_000.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_trigger = 0.0;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.flywheel_rpm, None);
+        assert!(output.stop_flywheel);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_trigger = 1.0;
+        input.flywheel.left_present = false;
+        input.flywheel.right_present = false;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.flywheel_rpm, None);
+    }
+
+    #[test]
+    fn right_bumper_toggles_intake_only_on_rising_edges() {
         let mut op = started();
         let mut world = TestWorld::default();
         let mut shot = TestShot(3_000.0);
         let mut input = full_input();
+        input.gamepad1.b = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Stop);
+        assert_eq!(output.set_april_tags_enabled, Some(true));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.b = false;
+        input.gamepad1.a = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Stop);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.a = false;
         input.gamepad1.right_bumper = true;
-        input.hive_target = Some(HiveTarget {
-            distance_cm: 100.0,
-            bearing_deg: 0.0,
-            ..HiveTarget::default()
-        });
-        input.flywheel.left_rpm = 3_000.0;
-        input.flywheel.right_rpm = 3_000.0;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
+
+        input.now_nanos += 20_000_000;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_bumper = false;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.right_bumper = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Stop);
+
+        input.now_nanos += 20_000_000;
+        input.hardware.intake_motor = false;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Hold);
+    }
+
+    #[test]
+    fn x_fires_below_flywheel_speed_and_held_x_does_not_retrigger() {
+        let mut op = started();
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(3_000.0);
+        let mut input = full_input();
+        input.gamepad1.right_trigger = 1.0;
+        input.gamepad1.x = true;
+        assert!(!input.flywheel.at_speed(3_000.0));
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.loader, LoaderCommand::Stroke);
-        assert_eq!(output.flywheel_rpm, Some(3_000.0));
         assert_eq!(op.load_state(), LoadState::Stroking);
-        assert!(output.events.iter().any(|event| event.name == "fire_start"));
+
+        input.now_nanos += 20_000_000;
+        input.loader.busy = true;
+        input.loader.phase = LoaderPhase::Stroking;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Hold);
+
+        input.now_nanos += 20_000_000;
+        input.loader.busy = false;
+        input.loader.phase = LoaderPhase::Stroked;
+        assert!(op.update(&input, &mut world, &mut shot).arm_shot_detector);
+
+        input.now_nanos += 20_000_000;
+        input.shot_state = ShotState::Confirmed;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Retract);
+        assert_eq!(op.load_state(), LoadState::Retracting);
+
+        input.now_nanos += 20_000_000;
+        input.loader.busy = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Hold);
+
+        input.now_nanos += 20_000_000;
+        input.loader.busy = false;
+        input.loader.phase = LoaderPhase::Home;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Hold);
+        assert!(output.idle_shot_detector);
+        assert_eq!(op.load_state(), LoadState::Idle);
+
+        input.now_nanos += 20_000_000;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Hold);
+        assert_eq!(op.load_state(), LoadState::Idle);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.x = false;
+        op.update(&input, &mut world, &mut shot);
+        input.now_nanos += 20_000_000;
+        input.gamepad1.x = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.loader, LoaderCommand::Stroke);
+    }
+
+    #[test]
+    fn start_resets_imu_yaw_only_on_rising_edges() {
+        let mut op = started();
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(3_000.0);
+        let mut input = full_input();
+        input.gamepad1.start = true;
+        assert!(op.update(&input, &mut world, &mut shot).reset_imu_yaw);
+
+        input.now_nanos += 20_000_000;
+        assert!(!op.update(&input, &mut world, &mut shot).reset_imu_yaw);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.start = false;
+        assert!(!op.update(&input, &mut world, &mut shot).reset_imu_yaw);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.start = true;
+        assert!(op.update(&input, &mut world, &mut shot).reset_imu_yaw);
     }
 
     #[test]

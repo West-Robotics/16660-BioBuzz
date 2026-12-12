@@ -1,8 +1,8 @@
 //! Passive JSON-lines match recording and bounded camera-frame capture.
 //!
-//! The Android storage chooser and OpenCV/JPEG implementation live at the
-//! adapter boundary. This module owns timestamps, JSON formatting, queueing,
-//! flush/drop policy, frame naming, rate limiting, and session byte budgets.
+//! The Android storage chooser lives at the adapter boundary. This module owns
+//! timestamps, JSON formatting, queueing, flush/drop policy, frame naming, rate
+//! limiting, session byte budgets, and pure-Rust JPEG encoding on frame workers.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -18,6 +18,7 @@ use crate::globals::{
     BLACKBOX_ENABLED, BLACKBOX_FRAME_CAPTURE_FPS, BLACKBOX_MAX_SESSION_MB, BLACKBOX_STATE_LOG_HZ,
 };
 use crate::rate_gate::RateGate;
+use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
 
 const LOG_QUEUE_CAPACITY: usize = 4096;
 const STOP_OFFER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -601,12 +602,35 @@ fn wall_time_millis() -> i64 {
     }
 }
 
-/// Process-wide monotonic clock used by log records. Frame adapters should
-/// normalize `captureTimeNanos` to this domain (or use this function directly).
+/// Monotonic clock used by log records. Android uses `CLOCK_MONOTONIC`, the
+/// same clock as `System.nanoTime()` and camera `captureTimeNanos`; host builds
+/// retain process-relative `Instant` timing for deterministic tests.
 pub fn monotonic_nanos() -> i64 {
+    #[cfg(target_os = "android")]
+    if let Some(nanos) = android_monotonic_nanos() {
+        return nanos;
+    }
+
     static START: OnceLock<Instant> = OnceLock::new();
     let nanos = START.get_or_init(Instant::now).elapsed().as_nanos();
     i64::try_from(nanos).unwrap_or(i64::MAX)
+}
+
+#[cfg(target_os = "android")]
+fn android_monotonic_nanos() -> Option<i64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid, writable timespec and CLOCK_MONOTONIC needs no
+    // other arguments. A failed call falls back to process-relative timing.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    let nanos = i128::from(time.tv_sec)
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(time.tv_nsec))?;
+    Some(i64::try_from(nanos).unwrap_or(i64::MAX))
 }
 
 fn write_log_loop(mut writer: BufWriter<File>, session: &LogSession, dropped_lines: &AtomicU64) {
@@ -655,10 +679,94 @@ impl RgbaFrame {
     }
 }
 
-/// Platform boundary for RGBA-to-BGR conversion and JPEG encoding. Keeping
-/// this callback explicit avoids an OpenCV/Android dependency in the recorder.
+/// JPEG encoding boundary used by the asynchronous frame worker.
 pub trait FrameEncoder: Send {
     fn encode_rgba_to_jpeg(&mut self, frame: &RgbaFrame) -> Result<Vec<u8>, String>;
+}
+
+const JPEG_QUALITY: u8 = 90;
+
+/// Pure-Rust production encoder. Alpha is discarded and pixels remain RGB;
+/// no OpenCV or Android bitmap APIs are required on the worker.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JpegFrameEncoder;
+
+impl JpegFrameEncoder {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl FrameEncoder for JpegFrameEncoder {
+    fn encode_rgba_to_jpeg(&mut self, frame: &RgbaFrame) -> Result<Vec<u8>, String> {
+        let width = u16::try_from(frame.width)
+            .map_err(|_| format!("JPEG width {} exceeds u16", frame.width))?;
+        let height = u16::try_from(frame.height)
+            .map_err(|_| format!("JPEG height {} exceeds u16", frame.height))?;
+        let rgb = rgba_to_rgb(frame)?;
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg, JPEG_QUALITY)
+            .encode(&rgb, width, height, ColorType::Rgb)
+            .map_err(|error| format!("JPEG encoding failed: {error}"))?;
+        Ok(jpeg)
+    }
+}
+
+fn packed_rgba_len(width: usize, height: usize) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("RGBA frame dimensions must be nonzero".to_owned());
+    }
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "RGBA frame dimensions overflow addressable memory".to_owned())
+}
+
+fn rgba_to_rgb(frame: &RgbaFrame) -> Result<Vec<u8>, String> {
+    let expected = packed_rgba_len(frame.width, frame.height)?;
+    if frame.data.len() != expected {
+        return Err(format!(
+            "packed RGBA frame requires exactly {expected} bytes, received {}",
+            frame.data.len()
+        ));
+    }
+    let rgb_len = (expected / 4)
+        .checked_mul(3)
+        .ok_or_else(|| "RGB frame dimensions overflow addressable memory".to_owned())?;
+    let mut rgb = Vec::with_capacity(rgb_len);
+    for pixel in frame.data.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
+    Ok(rgb)
+}
+
+/// Validates a strided RGBA view and returns its packed byte length. Extra
+/// backing bytes are permitted, but every advertised pixel must be present.
+fn validate_strided_rgba(
+    width: usize,
+    height: usize,
+    row_stride: usize,
+    data_len: usize,
+) -> Result<usize, String> {
+    let packed_len = packed_rgba_len(width, height)?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "RGBA row dimensions overflow addressable memory".to_owned())?;
+    if row_stride < row_bytes {
+        return Err(format!(
+            "RGBA row stride {row_stride} is smaller than row size {row_bytes}"
+        ));
+    }
+    let required = row_stride
+        .checked_mul(height - 1)
+        .and_then(|prefix| prefix.checked_add(row_bytes))
+        .ok_or_else(|| "RGBA frame layout overflows addressable memory".to_owned())?;
+    if data_len < required {
+        return Err(format!(
+            "strided RGBA frame requires at least {required} bytes, received {data_len}"
+        ));
+    }
+    Ok(packed_len)
 }
 
 #[derive(Debug)]
@@ -748,6 +856,39 @@ impl FrameGrabProcessor {
         let Some(frame) = frame else {
             return false;
         };
+        if packed_rgba_len(frame.width, frame.height).ok() != Some(frame.data.len()) {
+            return false;
+        }
+        self.process_frame_with(capture_time_nanos, || frame.clone())
+    }
+
+    /// Validates and routes a possibly padded RGBA view. Packing is deferred
+    /// until all capture gates pass, so rejected frames are not copied.
+    pub fn process_rgba(
+        &self,
+        width: usize,
+        height: usize,
+        row_stride: usize,
+        capture_time_nanos: i64,
+        data: &[u8],
+    ) -> Result<bool, String> {
+        let packed_len = validate_strided_rgba(width, height, row_stride, data.len())?;
+        Ok(self.process_frame_with(capture_time_nanos, || {
+            let row_bytes = width * 4;
+            let mut packed = Vec::with_capacity(packed_len);
+            for row in 0..height {
+                let start = row * row_stride;
+                packed.extend_from_slice(&data[start..start + row_bytes]);
+            }
+            RgbaFrame::new(width, height, packed)
+        }))
+    }
+
+    fn process_frame_with(
+        &self,
+        capture_time_nanos: i64,
+        copy_frame: impl FnOnce() -> RgbaFrame,
+    ) -> bool {
         if lock(&self.shared.queue).closed
             || !self.enabled.load(Ordering::Acquire)
             || !self.shared.black_box.active()
@@ -771,7 +912,7 @@ impl FrameGrabProcessor {
         }
         queue.frame_count = queue.frame_count.wrapping_add(1);
         let capture = Capture {
-            rgba: frame.clone(),
+            rgba: copy_frame(),
             directory,
             name: format!("frame_{:06}.jpg", queue.frame_count),
             capture_nanos: capture_time_nanos,
@@ -977,6 +1118,117 @@ mod tests {
         );
         let text = std::fs::read_to_string(session.join("state.jsonl")).expect("state log");
         assert!(!text.contains("bad"));
+    }
+
+    #[test]
+    fn rgb_conversion_and_jpeg_encoding_are_deterministic() {
+        let frame = RgbaFrame::new(
+            2,
+            2,
+            vec![
+                255, 0, 0, 0, 0, 255, 0, 64, 0, 0, 255, 128, 255, 255, 255, 255,
+            ],
+        );
+        assert_eq!(
+            rgba_to_rgb(&frame).expect("RGB conversion"),
+            vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+        );
+
+        let mut encoder = JpegFrameEncoder::new();
+        let first = encoder.encode_rgba_to_jpeg(&frame).expect("JPEG encoding");
+        let second = encoder
+            .encode_rgba_to_jpeg(&frame)
+            .expect("repeat JPEG encoding");
+        assert_eq!(first, second);
+        assert_eq!(&first[..2], &[0xff, 0xd8]);
+        assert_eq!(&first[first.len() - 2..], &[0xff, 0xd9]);
+        let baseline_sof = [
+            0xff, 0xc0, // Start of frame, baseline DCT.
+            0x00, 0x11, // Segment length for three components.
+            0x08, // Sample precision.
+            0x00, 0x02, // Height.
+            0x00, 0x02, // Width.
+            0x03, // RGB component count.
+        ];
+        assert!(
+            first
+                .windows(baseline_sof.len())
+                .any(|window| window == baseline_sof)
+        );
+
+        let different_alpha = RgbaFrame::new(
+            2,
+            2,
+            vec![255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 1, 255, 255, 255, 2],
+        );
+        assert_eq!(
+            encoder
+                .encode_rgba_to_jpeg(&different_alpha)
+                .expect("alpha-independent JPEG"),
+            first
+        );
+    }
+
+    #[test]
+    fn jpeg_encoder_rejects_malformed_packed_frames() {
+        let mut encoder = JpegFrameEncoder::new();
+        for data in [vec![0; 3], vec![0; 5]] {
+            let error = encoder
+                .encode_rgba_to_jpeg(&RgbaFrame::new(1, 1, data))
+                .expect_err("packed RGBA length must be exact");
+            assert!(error.contains("exactly 4 bytes"), "{error}");
+        }
+        assert!(
+            encoder
+                .encode_rgba_to_jpeg(&RgbaFrame::new(0, 1, Vec::new()))
+                .is_err()
+        );
+        let overflow = rgba_to_rgb(&RgbaFrame::new(usize::MAX, 2, Vec::new()))
+            .expect_err("dimension multiplication must be checked");
+        assert!(overflow.contains("overflow"), "{overflow}");
+        let width_error = encoder
+            .encode_rgba_to_jpeg(&RgbaFrame::new(65_536, 1, Vec::new()))
+            .expect_err("JPEG dimensions are u16");
+        assert!(width_error.contains("width"), "{width_error}");
+        let height_error = encoder
+            .encode_rgba_to_jpeg(&RgbaFrame::new(1, 65_536, Vec::new()))
+            .expect_err("JPEG dimensions are u16");
+        assert!(height_error.contains("height"), "{height_error}");
+    }
+
+    #[test]
+    fn strided_capture_validates_and_packs_only_accepted_frames() {
+        let directory = TestDirectory::new();
+        let black_box = Arc::new(BlackBox::new());
+        assert!(black_box.start(&directory.0, "strided"));
+        let processor = FrameGrabProcessor::with_black_box(
+            "FRONT",
+            Arc::clone(&black_box),
+            Box::new(CopyEncoder),
+        );
+        assert!(processor.process_rgba(2, 1, 7, 1_000, &[0; 7]).is_err());
+        assert!(processor.process_rgba(2, 2, 8, 1_000, &[0; 11]).is_err());
+        assert!(processor.process_rgba(0, 1, 0, 1_000, &[]).is_err());
+
+        let strided = [
+            1, 2, 3, 4, 5, 6, 7, 8, 90, 91, 92, 93, // First row plus padding.
+            9, 10, 11, 12, 13, 14, 15, 16, 94, 95, // Last row may omit padding.
+        ];
+        assert!(
+            processor
+                .process_rgba(2, 2, 12, 1_000, &strided)
+                .expect("valid strided RGBA")
+        );
+        let queue = lock(&processor.shared.queue);
+        let capture = queue.pending.as_ref().expect("accepted capture");
+        assert_eq!(capture.rgba.width, 2);
+        assert_eq!(capture.rgba.height, 2);
+        assert_eq!(
+            capture.rgba.data,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        drop(queue);
+        black_box.stop();
     }
 
     #[derive(Debug)]

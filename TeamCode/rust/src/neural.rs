@@ -7,9 +7,13 @@
 //!
 //! TFLite execution is kept behind raw tensor boundaries for Java adapter interop.
 
+use crate::autonomy::Sighting;
 use crate::globals::{
     NN_AGREE_EMA_ALPHA, NN_DETECT_CONFIDENCE, NN_DETECT_IOU, NN_GHOST_RATE_LIMIT, NN_LABELS,
     NN_REF_MARGIN, NN_REF_STALE_MS, NnMode,
+};
+use crate::vision::neural_measurements::{
+    NeuralIngestStatus, NeuralMeasurementStream, NeuralSnapshot,
 };
 
 // ============================================================================
@@ -54,8 +58,121 @@ impl Detection {
 }
 
 // ============================================================================
+// Production sighting fusion
+// ============================================================================
+
+/// A legacy sighting plus its optional center in full-frame camera pixels.
+///
+/// Pixel coordinates must come from the same camera image as the neural boxes.
+/// A sighting without pixels can still pass through OFF/ADVISORY and stale
+/// modes, but it cannot corroborate a neural detection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SightingTarget {
+    pub sighting: Sighting,
+    screen_center_px: Option<(f64, f64)>,
+}
+
+impl SightingTarget {
+    /// Wraps a sighting with an optional, finite full-frame pixel center.
+    /// Invalid coordinates are treated as absent rather than fabricated.
+    pub fn new(sighting: Sighting, screen_center_px: Option<(f64, f64)>) -> Self {
+        let screen_center_px = screen_center_px.filter(|(x, y)| x.is_finite() && y.is_finite());
+        Self {
+            sighting,
+            screen_center_px,
+        }
+    }
+
+    /// Wraps a producer sighting with its measured full-frame pixel center.
+    pub fn with_screen_center(sighting: Sighting, screen_x: f64, screen_y: f64) -> Self {
+        Self::new(sighting, Some((screen_x, screen_y)))
+    }
+
+    /// Returns the measured full-frame pixel center, if one was transported.
+    pub fn screen_center_px(&self) -> Option<(f64, f64)> {
+        self.screen_center_px
+    }
+
+    pub fn into_sighting(self) -> Sighting {
+        self.sighting
+    }
+
+    /// Builds a neural target from real ground projection supplied by the camera adapter.
+    ///
+    /// The projected sighting supplies distance, bearing, position sigma, and
+    /// clipping. Neural-owned fields are always taken from the detection: label,
+    /// capture time, full-frame box area, target kind, and pixel center. Invalid
+    /// geometry is rejected instead of becoming an actionable world-model target.
+    pub fn from_neural_projection(
+        detection: &Detection,
+        capture_time_nanos: i64,
+        mut projected: Sighting,
+    ) -> Option<Self> {
+        if detection.label_id >= NN_LABELS.len()
+            || capture_time_nanos <= 0
+            || !detection.x.is_finite()
+            || !detection.y.is_finite()
+            || !detection.w.is_finite()
+            || !detection.h.is_finite()
+            || detection.w <= 0.0
+            || detection.h <= 0.0
+            || !projected.distance_cm.is_finite()
+            || projected.distance_cm <= 0.0
+            || !projected.bearing_deg.is_finite()
+            || !projected.position_sigma_cm.is_finite()
+            || projected.position_sigma_cm <= 0.0
+        {
+            return None;
+        }
+        projected.label = detection.label().to_owned();
+        projected.capture_time_nanos = capture_time_nanos;
+        projected.contour_area = detection.w * detection.h;
+        projected.is_ball = detection.label() != "Flower";
+        Some(Self::with_screen_center(
+            projected,
+            detection.center_x(),
+            detection.center_y(),
+        ))
+    }
+}
+
+impl From<Sighting> for SightingTarget {
+    /// Wraps a legacy sighting without inventing pixel coordinates.
+    fn from(sighting: Sighting) -> Self {
+        Self::new(sighting, None)
+    }
+}
+
+/// Result of one production fusion update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NeuralFusionResult {
+    pub sightings: Vec<Sighting>,
+    pub ingest_status: NeuralIngestStatus,
+}
+
+// ============================================================================
 // Shot Predictor - tiny MLP for shot outcome prediction
 // ============================================================================
+
+fn parse_shot_model_values(record: &str, name: &str, count: usize) -> Result<Vec<f64>, String> {
+    let fields = record.split('\u{1f}').collect::<Vec<_>>();
+    if fields.len() != count {
+        return Err(format!("{name} must contain {count} values"));
+    }
+    fields
+        .into_iter()
+        .map(|field| {
+            let value = field
+                .parse::<f64>()
+                .map_err(|error| format!("invalid {name}: {error}"))?;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(format!("{name} must be finite"))
+            }
+        })
+        .collect()
+}
 
 /// Shot predictor state: the tiny MLP loaded from JSON by the adapter.
 pub struct ShotPredictor {
@@ -105,6 +222,53 @@ impl ShotPredictor {
         self.b2 = b2;
         self.available = valid;
         valid
+    }
+
+    pub fn init_from_records(
+        &mut self,
+        mean_record: &str,
+        std_record: &str,
+        neuron_records: &[&str],
+        b2_record: &str,
+    ) -> Result<bool, String> {
+        let mean = parse_shot_model_values(mean_record, "shotModel.mean", 3)?;
+        let std = parse_shot_model_values(std_record, "shotModel.std", 3)?;
+        let mut w1 = Vec::with_capacity(neuron_records.len());
+        let mut b1 = Vec::with_capacity(neuron_records.len());
+        let mut w2 = Vec::with_capacity(neuron_records.len());
+        for record in neuron_records {
+            let neuron = parse_shot_model_values(record, "shotModel.neuron", 5)?;
+            w1.push([neuron[0], neuron[1], neuron[2]]);
+            b1.push(neuron[3]);
+            w2.push(neuron[4]);
+        }
+        let b2 = parse_shot_model_values(b2_record, "shotModel.b2", 1)?[0];
+        Ok(self.init(
+            mean.try_into().unwrap(),
+            std.try_into().unwrap(),
+            w1,
+            b1,
+            w2,
+            b2,
+        ))
+    }
+
+    pub fn init_from_batch(&mut self, batch: &crate::batch::Batch) -> Result<bool, String> {
+        let neurons = batch.get_all("shotModel.neuron");
+        if neurons.is_empty() {
+            return Ok(false);
+        }
+        let required = |key| {
+            batch
+                .get(key)
+                .ok_or_else(|| format!("missing {key} for shotModel.neuron"))
+        };
+        self.init_from_records(
+            required("shotModel.mean")?,
+            required("shotModel.std")?,
+            &neurons,
+            required("shotModel.b2")?,
+        )
     }
 
     /// Returns true if a model is loaded and ready.
@@ -254,6 +418,50 @@ impl NeuralReferee {
         }
     }
 
+    pub fn publish_snapshot(&mut self, snapshot: &NeuralSnapshot) {
+        let detections = snapshot
+            .detections
+            .iter()
+            .filter_map(|measurement| {
+                let label_id = NN_LABELS
+                    .iter()
+                    .position(|label| *label == measurement.label)?;
+                Some(Detection {
+                    label_id,
+                    confidence: measurement.confidence,
+                    x: measurement.left_px,
+                    y: measurement.top_px,
+                    w: measurement.width_px,
+                    h: measurement.height_px,
+                })
+            })
+            .collect();
+        self.publish_at(
+            detections,
+            snapshot.timing.capture_time_nanos,
+            Some(snapshot.timing.inference_ms),
+        );
+    }
+
+    /// Ingests a transported snapshot into a persistent stream and publishes it only once.
+    ///
+    /// Duplicate, older, missing, and conflicting records never advance the
+    /// referee's capture timestamp, detections, inference time, or freshness.
+    /// A newer accepted empty snapshot deliberately clears the previous verdict.
+    pub fn ingest_snapshot(
+        &mut self,
+        stream: &mut NeuralMeasurementStream,
+        snapshot: Option<NeuralSnapshot>,
+    ) -> Result<NeuralIngestStatus, String> {
+        let status = stream.ingest(snapshot)?;
+        if status == NeuralIngestStatus::Accepted {
+            if let Some(snapshot) = stream.latest() {
+                self.publish_snapshot(snapshot);
+            }
+        }
+        Ok(status)
+    }
+
     /// Returns the latest detections.
     #[inline]
     pub fn latest(&self) -> &[Detection] {
@@ -285,7 +493,9 @@ impl NeuralReferee {
             return false;
         };
         let age_nanos = now_nanos.wrapping_sub(capture_time_nanos);
-        (age_nanos as f64) < NN_REF_STALE_MS * 1_000_000.0
+        capture_time_nanos > 0
+            && age_nanos >= 0
+            && (age_nanos as f64) < NN_REF_STALE_MS * 1_000_000.0
     }
 
     /// Resets EMA statistics and auto-demotion, preserving the latest verdict.
@@ -399,10 +609,9 @@ impl NeuralReferee {
             .iter()
             .filter(|detection| detection.label_id < NN_LABELS.len())
             .filter(|detection| {
-                targets.iter().all(|target| {
-                    detection.label() != target.label()
-                        || !Self::inside_box(target.center_x(), target.center_y(), detection)
-                })
+                targets
+                    .iter()
+                    .all(|target| !Self::matches_detection(target, detection))
             })
             .filter_map(|detection| convert_detection(detection, capture_time_nanos))
             .collect();
@@ -425,10 +634,20 @@ impl NeuralReferee {
     where
         T: TargetView,
     {
-        self.latest_list.iter().any(|detection| {
-            detection.label() == target.label()
-                && Self::inside_box(target.center_x(), target.center_y(), detection)
-        })
+        self.latest_list
+            .iter()
+            .any(|detection| Self::matches_detection(target, detection))
+    }
+
+    #[inline]
+    fn matches_detection<T>(target: &T, detection: &Detection) -> bool
+    where
+        T: TargetView,
+    {
+        detection.label() == target.label()
+            && target
+                .center_pixels()
+                .is_some_and(|(center_x, center_y)| Self::inside_box(center_x, center_y, detection))
     }
 
     #[inline]
@@ -442,17 +661,73 @@ impl NeuralReferee {
     }
 }
 
-/// Trait for viewing target properties (label, center position).
+/// Trait for viewing target properties (label, optional pixel center).
 /// Used by NeuralReferee to check corroboration without tight coupling.
 pub trait TargetView {
     /// Returns the target's label/identifier string.
     fn label(&self) -> &str;
 
-    /// Center X coordinate in pixels.
-    fn center_x(&self) -> f64;
+    /// Returns the measured full-frame center. `None` never corroborates a box.
+    fn center_pixels(&self) -> Option<(f64, f64)>;
+}
 
-    /// Center Y coordinate in pixels.
-    fn center_y(&self) -> f64;
+impl TargetView for SightingTarget {
+    fn label(&self) -> &str {
+        &self.sighting.label
+    }
+
+    fn center_pixels(&self) -> Option<(f64, f64)> {
+        self.screen_center_px()
+    }
+}
+
+/// Fuses one tick of legacy sightings with the persistent neural verdict.
+///
+/// External sightings are merged before native sightings, matching the existing
+/// Runtime ordering, and the existing 500 ms legacy freshness rule is applied in
+/// every mode. `stream` and `referee` must be retained across ticks. Only an
+/// accepted newer snapshot is published to the referee.
+///
+/// `project_detection` is called only for detector-only targets in fresh PRIMARY
+/// mode. It must use real camera geometry and return distance, bearing, position
+/// sigma, and clipping in a `Sighting`; neural-owned fields are populated by
+/// [SightingTarget::from_neural_projection].
+pub fn fuse_neural_sightings_at<F>(
+    now_nanos: i64,
+    mode: NnMode,
+    native_sightings: &[SightingTarget],
+    external_sightings: &[SightingTarget],
+    snapshot: Option<NeuralSnapshot>,
+    stream: &mut NeuralMeasurementStream,
+    referee: &mut NeuralReferee,
+    mut project_detection: F,
+) -> Result<NeuralFusionResult, String>
+where
+    F: FnMut(&Detection, i64) -> Option<Sighting>,
+{
+    let ingest_status = referee.ingest_snapshot(stream, snapshot)?;
+    let mut targets = external_sightings.to_vec();
+    targets.extend_from_slice(native_sightings);
+    targets.retain(|target| legacy_sighting_is_fresh(&target.sighting, now_nanos));
+
+    let targets = referee.filter_targets_at(&targets, mode, now_nanos, |detection, capture| {
+        let projected = project_detection(detection, capture)?;
+        SightingTarget::from_neural_projection(detection, capture, projected)
+    });
+    Ok(NeuralFusionResult {
+        sightings: targets
+            .into_iter()
+            .map(SightingTarget::into_sighting)
+            .collect(),
+        ingest_status,
+    })
+}
+
+fn legacy_sighting_is_fresh(sighting: &Sighting, now_nanos: i64) -> bool {
+    sighting.capture_time_nanos == 0 || {
+        let age = now_nanos.wrapping_sub(sighting.capture_time_nanos);
+        age >= 0 && age <= 500_000_000
+    }
 }
 
 // ============================================================================
@@ -597,6 +872,7 @@ fn sigmoid(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vision::neural_measurements::{NeuralDetection, NeuralTiming};
 
     const CAPTURE_NANOS: i64 = 5_000_000_000;
     const FRESH_NANOS: i64 = CAPTURE_NANOS + 100_000_000;
@@ -679,6 +955,137 @@ mod tests {
         assert_eq!(referee.inference_ms(), 12.5);
         assert!(referee.is_fresh_at(FRESH_NANOS));
         assert!(!referee.is_fresh_at(STALE_NANOS));
+    }
+
+    #[test]
+    fn neural_snapshot_bridge_preserves_measurements_and_clears_empty_results() {
+        let mut referee = NeuralReferee::new();
+        let snapshot = NeuralSnapshot {
+            timing: NeuralTiming {
+                capture_time_nanos: CAPTURE_NANOS,
+                inference_ms: 17.25,
+                input_width: 320,
+                input_height: 320,
+            },
+            detections: vec![
+                NeuralDetection {
+                    label: "Nectar Blue".to_owned(),
+                    confidence: 0.82,
+                    left_px: 11.0,
+                    top_px: 22.0,
+                    width_px: 33.0,
+                    height_px: 44.0,
+                    capture_time_nanos: CAPTURE_NANOS,
+                },
+                NeuralDetection {
+                    label: "Unrecognized".to_owned(),
+                    confidence: 0.99,
+                    left_px: 0.0,
+                    top_px: 0.0,
+                    width_px: 10.0,
+                    height_px: 10.0,
+                    capture_time_nanos: CAPTURE_NANOS,
+                },
+            ],
+        };
+
+        referee.publish_snapshot(&snapshot);
+
+        assert_eq!(referee.latest().len(), 1);
+        assert_eq!(referee.latest()[0].label(), "Nectar Blue");
+        assert_eq!(referee.latest()[0].confidence, 0.82);
+        assert_eq!(referee.latest()[0].x, 11.0);
+        assert_eq!(referee.latest()[0].y, 22.0);
+        assert_eq!(referee.latest()[0].w, 33.0);
+        assert_eq!(referee.latest()[0].h, 44.0);
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS));
+        assert_eq!(referee.inference_ms(), 17.25);
+
+        referee.publish_snapshot(&NeuralSnapshot {
+            timing: NeuralTiming {
+                capture_time_nanos: CAPTURE_NANOS + 1,
+                ..snapshot.timing
+            },
+            detections: Vec::new(),
+        });
+        assert!(referee.latest().is_empty());
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS + 1));
+    }
+
+    #[test]
+    fn persistent_ingest_only_publishes_accepted_newer_snapshots() {
+        let snapshot = neural_snapshot(
+            CAPTURE_NANOS,
+            vec![neural_measurement("Pollen", CAPTURE_NANOS, 100.0, 100.0)],
+        );
+        let mut stream = NeuralMeasurementStream::default();
+        let mut referee = NeuralReferee::new();
+
+        assert_eq!(
+            referee
+                .ingest_snapshot(&mut stream, Some(snapshot.clone()))
+                .unwrap(),
+            NeuralIngestStatus::Accepted
+        );
+        assert_eq!(
+            referee
+                .ingest_snapshot(&mut stream, Some(snapshot))
+                .unwrap(),
+            NeuralIngestStatus::Duplicate
+        );
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS));
+        assert_eq!(referee.latest()[0].label(), "Pollen");
+        assert!(referee.is_fresh_at(FRESH_NANOS));
+        assert!(!referee.is_fresh_at(STALE_NANOS));
+
+        let older = neural_snapshot(
+            CAPTURE_NANOS - 1,
+            vec![neural_measurement(
+                "Flower",
+                CAPTURE_NANOS - 1,
+                300.0,
+                100.0,
+            )],
+        );
+        assert_eq!(
+            referee.ingest_snapshot(&mut stream, Some(older)).unwrap(),
+            NeuralIngestStatus::IgnoredOlder
+        );
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS));
+        assert_eq!(referee.latest()[0].label(), "Pollen");
+        assert_eq!(referee.inference_ms(), 12.5);
+
+        let conflicting = neural_snapshot(CAPTURE_NANOS, Vec::new());
+        assert!(
+            referee
+                .ingest_snapshot(&mut stream, Some(conflicting))
+                .is_err()
+        );
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS));
+        assert_eq!(referee.latest()[0].label(), "Pollen");
+
+        assert_eq!(
+            referee
+                .ingest_snapshot(
+                    &mut stream,
+                    Some(neural_snapshot(CAPTURE_NANOS + 1, Vec::new())),
+                )
+                .unwrap(),
+            NeuralIngestStatus::Accepted
+        );
+        assert_eq!(referee.latest_capture_nanos(), Some(CAPTURE_NANOS + 1));
+        assert!(referee.latest().is_empty());
+    }
+
+    #[test]
+    fn neural_referee_rejects_future_and_nonpositive_capture_times() {
+        let mut referee = NeuralReferee::new();
+        referee.publish(vec![detection(0, 100.0, 100.0)], 0, None);
+        assert!(!referee.is_fresh_at(CAPTURE_NANOS));
+
+        referee.publish(vec![detection(0, 100.0, 100.0)], CAPTURE_NANOS, None);
+        assert!(!referee.is_fresh_at(CAPTURE_NANOS - 1));
+        assert!(referee.is_fresh_at(CAPTURE_NANOS));
     }
 
     #[test]
@@ -841,12 +1248,8 @@ mod tests {
             &self.label
         }
 
-        fn center_x(&self) -> f64 {
-            self.cx
-        }
-
-        fn center_y(&self) -> f64 {
-            self.cy
+        fn center_pixels(&self) -> Option<(f64, f64)> {
+            Some((self.cx, self.cy))
         }
     }
 
@@ -869,6 +1272,47 @@ mod tests {
         }
     }
 
+    fn neural_measurement(
+        label: &str,
+        capture_nanos: i64,
+        left_px: f64,
+        top_px: f64,
+    ) -> NeuralDetection {
+        NeuralDetection {
+            label: label.to_owned(),
+            confidence: 0.9,
+            left_px,
+            top_px,
+            width_px: 50.0,
+            height_px: 50.0,
+            capture_time_nanos: capture_nanos,
+        }
+    }
+
+    fn neural_snapshot(capture_nanos: i64, detections: Vec<NeuralDetection>) -> NeuralSnapshot {
+        NeuralSnapshot {
+            timing: NeuralTiming {
+                capture_time_nanos: capture_nanos,
+                inference_ms: 12.5,
+                input_width: 320,
+                input_height: 320,
+            },
+            detections,
+        }
+    }
+
+    fn legacy_sighting(label: &str, capture_nanos: i64) -> Sighting {
+        Sighting {
+            label: label.to_owned(),
+            distance_cm: 75.0,
+            bearing_deg: 0.0,
+            contour_area: 500.0,
+            capture_time_nanos: capture_nanos,
+            position_sigma_cm: 5.0,
+            ..Sighting::default()
+        }
+    }
+
     fn convert_detection(detection: &Detection, capture_nanos: i64) -> Option<MockTarget> {
         assert_eq!(capture_nanos, CAPTURE_NANOS);
         Some(target(
@@ -878,8 +1322,147 @@ mod tests {
         ))
     }
 
-    fn no_conversion(_: &Detection, _: i64) -> Option<MockTarget> {
+    fn no_conversion<T>(_: &Detection, _: i64) -> Option<T> {
         panic!("detector-only conversion is not allowed in this mode")
+    }
+
+    #[test]
+    fn sighting_targets_corroborate_only_with_matching_real_pixels() {
+        let mut referee = NeuralReferee::new();
+        referee.publish(vec![detection(0, 100.0, 100.0)], CAPTURE_NANOS, None);
+        let targets = vec![
+            SightingTarget::with_screen_center(
+                legacy_sighting("Pollen", CAPTURE_NANOS),
+                125.0,
+                125.0,
+            ),
+            SightingTarget::with_screen_center(
+                legacy_sighting("Flower", CAPTURE_NANOS),
+                125.0,
+                125.0,
+            ),
+            SightingTarget::with_screen_center(
+                legacy_sighting("Pollen", CAPTURE_NANOS),
+                500.0,
+                500.0,
+            ),
+        ];
+
+        let filtered =
+            referee.filter_targets_at(&targets, NnMode::Referee, FRESH_NANOS, no_conversion);
+
+        assert_eq!(filtered, vec![targets[0].clone()]);
+    }
+
+    #[test]
+    fn sightings_without_pixels_do_not_corroborate_neural_boxes() {
+        let mut referee = NeuralReferee::new();
+        let detection = detection(0, 100.0, 100.0);
+        referee.publish(vec![detection], CAPTURE_NANOS, None);
+        let no_pixels = SightingTarget::from(legacy_sighting("Pollen", CAPTURE_NANOS));
+        let invalid_pixels = SightingTarget::new(
+            legacy_sighting("Pollen", CAPTURE_NANOS),
+            Some((f64::NAN, 125.0)),
+        );
+        assert_eq!(no_pixels.screen_center_px(), None);
+        assert_eq!(invalid_pixels.screen_center_px(), None);
+
+        let filtered = referee.filter_targets_at(
+            &[no_pixels.clone(), invalid_pixels],
+            NnMode::Referee,
+            FRESH_NANOS,
+            no_conversion,
+        );
+        assert!(filtered.is_empty());
+
+        let primary = referee.filter_targets_at(
+            &[no_pixels],
+            NnMode::Primary,
+            FRESH_NANOS,
+            |detection, capture_nanos| {
+                SightingTarget::from_neural_projection(
+                    detection,
+                    capture_nanos,
+                    legacy_sighting("ignored", 0),
+                )
+            },
+        );
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].sighting.label, "Pollen");
+        assert_eq!(primary[0].sighting.capture_time_nanos, CAPTURE_NANOS);
+        assert_eq!(primary[0].sighting.contour_area, 2500.0);
+        assert_eq!(primary[0].screen_center_px(), Some((125.0, 125.0)));
+    }
+
+    #[test]
+    fn production_fusion_preserves_authority_modes_freshness_and_capture_time() {
+        let snapshot = neural_snapshot(
+            CAPTURE_NANOS,
+            vec![
+                neural_measurement("Pollen", CAPTURE_NANOS, 100.0, 100.0),
+                neural_measurement("Flower", CAPTURE_NANOS, 300.0, 100.0),
+            ],
+        );
+        let native = vec![
+            SightingTarget::with_screen_center(
+                legacy_sighting("Pollen", CAPTURE_NANOS),
+                125.0,
+                125.0,
+            ),
+            SightingTarget::from(legacy_sighting("Pollen", CAPTURE_NANOS)),
+            SightingTarget::with_screen_center(
+                legacy_sighting("Nectar Red", FRESH_NANOS - 500_000_001),
+                325.0,
+                125.0,
+            ),
+        ];
+        let external = vec![SightingTarget::from(legacy_sighting("Nectar Blue", 0))];
+
+        for mode in [
+            NnMode::Off,
+            NnMode::Advisory,
+            NnMode::Referee,
+            NnMode::Primary,
+        ] {
+            let mut stream = NeuralMeasurementStream::default();
+            let mut referee = NeuralReferee::new();
+            let mut projections = 0;
+            let result = fuse_neural_sightings_at(
+                FRESH_NANOS,
+                mode,
+                &native,
+                &external,
+                Some(snapshot.clone()),
+                &mut stream,
+                &mut referee,
+                |_, _| {
+                    projections += 1;
+                    Some(legacy_sighting("ignored", 0))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(result.ingest_status, NeuralIngestStatus::Accepted);
+            let labels: Vec<_> = result
+                .sightings
+                .iter()
+                .map(|sighting| sighting.label.as_str())
+                .collect();
+            let expected: &[&str] = match mode {
+                NnMode::Off | NnMode::Advisory => &["Nectar Blue", "Pollen", "Pollen"],
+                NnMode::Referee => &["Pollen"],
+                NnMode::Primary => &["Pollen", "Flower"],
+            };
+            assert_eq!(labels, expected, "mode {mode:?}");
+            assert_eq!(projections, usize::from(mode == NnMode::Primary));
+            if mode == NnMode::Primary {
+                let added = &result.sightings[1];
+                assert_eq!(added.capture_time_nanos, CAPTURE_NANOS);
+                assert_eq!(added.contour_area, 2500.0);
+                assert!(!added.is_ball);
+                assert_eq!(added.distance_cm, 75.0);
+            }
+        }
     }
 
     #[test]

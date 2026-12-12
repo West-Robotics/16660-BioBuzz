@@ -3,11 +3,13 @@
 //! Image inputs are borrowed, row-strided bytes. Camera ownership, preview
 //! rendering, and model execution deliberately remain in the platform adapter.
 
+pub mod april_tags;
 pub mod camera_optics;
 pub mod config;
 pub mod down_camera_geometry;
 pub mod feature_tracking;
 pub mod multi_color_ball_processor;
+pub mod neural_measurements;
 pub mod scene_estimation;
 pub mod subsystem;
 

@@ -32,6 +32,8 @@ public final class NativeVision implements AutoCloseable {
     private final boolean hasFrontCamera;
     private final FrameProcessor upProcessor;
     private final FrameProcessor frontProcessor;
+    private final NativeAprilTags aprilTags;
+    private final NativeNeural neural;
     private final VisionPortal upPortal;
     private final VisionPortal frontPortal;
     private final boolean previewAvailable;
@@ -51,6 +53,9 @@ public final class NativeVision implements AutoCloseable {
         hasFrontCamera = frontWebcam != null;
         upProcessor = streamFrames && hasUpCamera ? new FrameProcessor("up") : null;
         frontProcessor = streamFrames && hasFrontCamera ? new FrameProcessor("front") : null;
+        aprilTags = streamFrames ? new NativeAprilTags() : null;
+        neural = streamFrames && hasFrontCamera
+                ? new NativeNeural(hardwareMap.appContext) : null;
 
         int cameraCount = streamFrames ? (hasUpCamera ? 1 : 0) + (hasFrontCamera ? 1 : 0) : 0;
         int[] viewIds = new int[] {0, 0};
@@ -76,15 +81,26 @@ public final class NativeVision implements AutoCloseable {
         previewAvailable = idsAvailable;
 
         upPortal = streamFrames && hasUpCamera
-                ? portal(upWebcam, UP_WIDTH, UP_HEIGHT, viewIds[0], upProcessor) : null;
+                ? portal(upWebcam, UP_WIDTH, UP_HEIGHT, viewIds[0], upProcessor,
+                        aprilTags.getUpProcessor(), null) : null;
         frontPortal = streamFrames && hasFrontCamera
-                ? portal(frontWebcam, FRONT_WIDTH, FRONT_HEIGHT, viewIds[1], frontProcessor) : null;
+                ? portal(frontWebcam, FRONT_WIDTH, FRONT_HEIGHT, viewIds[1], frontProcessor,
+                        aprilTags.getFrontProcessor(), neural) : null;
+        if (aprilTags != null) {
+            aprilTags.attachPortals(upPortal, frontPortal);
+        }
     }
 
     /** Adds camera presence and any asynchronous camera errors to this tick's input. */
     public void addInput(NativeBatch.Builder input) {
         input.add("hw.upCamera", hasUpCamera);
         input.add("hw.frontCamera", hasFrontCamera);
+        if (aprilTags != null) {
+            aprilTags.addInput(input);
+        }
+        if (neural != null) {
+            neural.addInput(input);
+        }
         String error;
         while ((error = inputErrors.poll()) != null) {
             input.add("adapterError", error);
@@ -107,8 +123,10 @@ public final class NativeVision implements AutoCloseable {
             return;
         }
 
-        // This narrow bridge leaves AprilTag/TFLite detector ownership to the native frame consumer.
         aprilTagsEnabled = requestedAprilTags;
+        if (aprilTags != null) {
+            aprilTags.setEnabled(requestedAprilTags);
+        }
         overlayText = requestedOverlay;
         setPreviewEnabled(requestedPreview);
         if (closeVision) {
@@ -139,17 +157,23 @@ public final class NativeVision implements AutoCloseable {
             int width,
             int height,
             int viewId,
-            FrameProcessor processor) {
+            FrameProcessor processor,
+            VisionProcessor aprilTagProcessor,
+            VisionProcessor neuralProcessor) {
         try {
-            return new VisionPortal.Builder()
+            VisionPortal.Builder builder = new VisionPortal.Builder()
                     .setCamera(webcam)
                     .setCameraResolution(new Size(width, height))
                     .setStreamFormat(VisionPortal.StreamFormat.MJPEG)
                     .setLiveViewContainerId(viewId)
                     .setShowStatsOverlay(false)
-                    .enableLiveView(false)
-                    .addProcessors(processor)
-                    .build();
+                    .enableLiveView(false);
+            if (neuralProcessor == null) {
+                builder.addProcessors(aprilTagProcessor, processor);
+            } else {
+                builder.addProcessors(aprilTagProcessor, processor, neuralProcessor);
+            }
+            return builder.build();
         } catch (RuntimeException error) {
             reportAdapterError("camera " + processor.camera, error);
             return null;
@@ -202,6 +226,20 @@ public final class NativeVision implements AutoCloseable {
         }
         closed = true;
         previewEnabled = false;
+        if (aprilTags != null) {
+            try {
+                aprilTags.close();
+            } catch (RuntimeException error) {
+                reportAdapterError("close AprilTags", error);
+            }
+        }
+        if (neural != null) {
+            try {
+                neural.close();
+            } catch (RuntimeException error) {
+                reportAdapterError("close neural", error);
+            }
+        }
         closePortal(upPortal, "up");
         closePortal(frontPortal, "front");
         if (upProcessor != null) {
@@ -249,6 +287,9 @@ public final class NativeVision implements AutoCloseable {
         public Object processFrame(Mat frame, long captureTimeNanos) {
             if (closed || frame == null || frame.empty()) {
                 return null;
+            }
+            if (aprilTags != null) {
+                aprilTags.onCameraFrame(camera, captureTimeNanos);
             }
             try {
                 if (rgba == null) {

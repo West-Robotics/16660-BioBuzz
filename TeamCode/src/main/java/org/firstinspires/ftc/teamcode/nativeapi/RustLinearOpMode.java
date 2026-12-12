@@ -1,6 +1,7 @@
 package org.firstinspires.ftc.teamcode.nativeapi;
 
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import org.firstinspires.ftc.robotcore.external.Telemetry;
 import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
@@ -109,7 +110,7 @@ public class RustLinearOpMode extends LinearOpMode {
                     if (caption.isEmpty()) {
                         telemetry.addLine(text);
                     } else {
-                        telemetry.addData(caption, text);
+                        addText(telemetry, caption, text);
                     }
                 }
             }
@@ -134,6 +135,10 @@ public class RustLinearOpMode extends LinearOpMode {
         for (String error : errors) {
             telemetry.addLine("adapterError: " + error);
         }
+    }
+
+    static void addText(Telemetry telemetry, String caption, String text) {
+        telemetry.addData(caption, (Object) text);
     }
 
     private static boolean usesVision(String name) {
