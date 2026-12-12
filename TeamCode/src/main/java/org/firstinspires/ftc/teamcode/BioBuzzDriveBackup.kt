@@ -79,10 +79,10 @@ import kotlin.math.abs
  * different speeds throws the ball sideways. The hub's own RUN_USING_ENCODER
  * loop is deliberately not used: it saturates far above the commanded RPM.
  *
- * Controller controls (same sticks as BioBuzz TeleOp):
- *   left stick Y  drive forward / back
- *   left stick X  strafe left / right
- *   right stick X turn left / right
+ * Controller controls (this gamepad's axes are reported rotated — see
+ * updateDrive; verify with the "sticks LX LY RX RY" telemetry line):
+ *   left stick    drive forward / back AND strafe left / right (one stick)
+ *   right stick   turn left / right
  *   R1            intake toggle ON/OFF
  *   RT (full)     flywheel to 3000 RPM max (not just >30%)
  *   X hold        loader feed (+power)
@@ -178,12 +178,18 @@ class BioBuzzDriveBackup : LinearOpMode() {
     // ================================================================ mechanism
 
     private fun updateDrive() {
-        // Same stick reads as BioBuzzTeleOp — push up drives forward, push right
-        // strafes right, right stick left/right turns. A rotated assignment here
-        // is what made the left stick's up/down drive laterally.
-        val forward = deadzone(-gamepad1.left_stick_y.toDouble())
-        val strafe = deadzone(gamepad1.left_stick_x.toDouble())
-        val turn = deadzone(gamepad1.right_stick_x.toDouble())
+        // This gamepad reports its axes in a rotated order — measured on the
+        // robot 2026-12-11 (left stick up/down showed up in right_stick_x,
+        // left stick left/right in left_stick_y, right stick left/right in
+        // left_stick_x). So the physical sticks map to SDK fields as:
+        //   left stick vertical   -> right_stick_x
+        //   left stick horizontal -> left_stick_y
+        //   right stick horizontal-> left_stick_x
+        // Check the "sticks LX LY RX RY" telemetry line: move one physical
+        // stick and the matching field is the one that moves.
+        val forward = deadzone(-gamepad1.right_stick_x.toDouble())
+        val strafe = deadzone(gamepad1.left_stick_y.toDouble())
+        val turn = deadzone(gamepad1.left_stick_x.toDouble())
 
         val scale = if (gamepad1.right_bumper) SLOW_SCALE else 1.0
         val wheels = DriveConfig.mix(forward, strafe, turn)
