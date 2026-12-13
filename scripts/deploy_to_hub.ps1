@@ -17,6 +17,14 @@ function Die  { Write-Host "  ERROR $args" -ForegroundColor Red; exit 1 }
 $ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $ProjectDir
 
+$CargoDir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$Cargo = Join-Path $CargoDir "bin/cargo.exe"
+if (Test-Path $Cargo) {
+    $env:Path = (Join-Path $CargoDir "bin") + ";" + $env:Path
+    $env:BIORUST_CARGO = $Cargo
+    $env:RUSTUP_TOOLCHAIN = "1.98.1"
+}
+
 Write-Host "======================================================================"
 Write-Host " Flash the robot (Windows)"
 Write-Host "======================================================================"
@@ -24,10 +32,15 @@ Write-Host "====================================================================
 # ---------------------------------------------------------- 1. locate adb
 Say "Locating adb..."
 $Adb = $null
-if (Test-Path "local.properties") {
+$SdkDir = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+if ($SdkDir) {
+    $candidate = Join-Path $SdkDir "platform-tools/adb.exe"
+    if (Test-Path $candidate) { $Adb = $candidate }
+}
+if (-not $Adb -and (Test-Path "local.properties")) {
     $line = Select-String -Path "local.properties" -Pattern '^sdk\.dir=(.*)$' | Select-Object -First 1
     if ($line) {
-        $sdk = ($line.Matches[0].Groups[1].Value -replace '\\:', ':') -replace '\\', '/'
+        $sdk = (($line.Matches[0].Groups[1].Value -replace '\\:', ':' -replace '\\ ', ' ') -replace '\\', '/')
         $candidate = Join-Path $sdk "platform-tools/adb.exe"
         if (Test-Path $candidate) { $Adb = $candidate }
     }
@@ -51,7 +64,7 @@ Ok "APK: $Apk"
 Say "Looking for the Control Hub..."
 function Find-Device {
     $out = & $Adb devices 2>$null
-    return ($out | Select-String -Pattern '^[0-9a-f]+\s+device$') -ne $null
+    return ($out | Select-String -Pattern '^\S+\s+device\s*$') -ne $null
 }
 
 if (Find-Device) {
@@ -66,6 +79,10 @@ if (Find-Device) {
     if (-not (Find-Device)) { Die "No Control Hub appeared after 10 minutes. Check the cable." }
 } else {
     Die "No Control Hub found on USB. Plug it in with a USB-C DATA cable, or re-run with -Wait."
+}
+$connectedDevices = @(& $Adb devices 2>$null | Select-String -Pattern '^\S+\s+device\s*$')
+if ($connectedDevices.Count -gt 1 -and -not $env:ANDROID_SERIAL) {
+    Die "Multiple Android devices found. Set ANDROID_SERIAL to the Control Hub serial and re-run."
 }
 & $Adb devices -l | ForEach-Object { Write-Host "    $_" }
 
@@ -86,8 +103,8 @@ Start-Sleep -Seconds 10
 
 # ---------------------------------------------------------- 6. VERIFY
 Say "Verifying the app actually started..."
-$Pid = (& $Adb shell pidof com.qualcomm.ftcrobotcontroller 2>$null | Out-String).Trim()
-if (-not $Pid) {
+$AppPid = (& $Adb shell pidof com.qualcomm.ftcrobotcontroller 2>$null | Out-String).Trim()
+if (-not $AppPid) {
     Write-Host ""
     Warn "The app is NOT running - something crashed on launch."
     & $Adb logcat -d -t 400 2>$null | Select-String -Pattern "FATAL EXCEPTION|AndroidRuntime" | Select-Object -Last 10 | ForEach-Object { Write-Host "    $_" }
@@ -98,7 +115,7 @@ if (-not $Pid) {
     Write-Host "  The robot will still work with the PREVIOUS app if one was installed."
     exit 1
 }
-Ok "app running (pid $Pid)"
+Ok "app running (pid $AppPid)"
 
 Say "Saved robot configurations on the hub:"
 & $Adb shell 'ls /sdcard/FIRST/*.xml' 2>$null | ForEach-Object { Write-Host "    $_" }

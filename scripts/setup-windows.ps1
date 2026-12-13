@@ -1,130 +1,181 @@
-# =============================================================================
-# setup-windows.ps1 — one-command project setup on Windows
-#
-#   powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
-#
-# If PowerShell blocks the script, run it from the project folder with:
-#   powershell -ExecutionPolicy Bypass -File .\scripts\setup-windows.ps1
-#
-# See the manual (Chapter 3) for what each step does and how to fix any
-# error by hand. Safe to run more than once.
-# =============================================================================
-
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 $ErrorActionPreference = "Stop"
 
-function Say  { Write-Host "==> $args" -ForegroundColor Cyan }
-function Ok   { Write-Host "  OK   $args" -ForegroundColor Green }
+function Say { Write-Host "==> $args" -ForegroundColor Cyan }
+function Ok { Write-Host "  OK   $args" -ForegroundColor Green }
 function Warn { Write-Host "  WARN $args" -ForegroundColor Yellow }
-function Die  { Write-Host "  ERROR $args" -ForegroundColor Red; exit 1 }
+function Die { Write-Host "  ERROR $args" -ForegroundColor Red; exit 1 }
+function Check-Native($Message) { if ($LASTEXITCODE -ne 0) { Die $Message } }
 
-Write-Host "======================================================================"
-Write-Host " BioBuzz project setup (Windows)"
-Write-Host "======================================================================"
-
-$ProjectDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$ProjectDir = Split-Path -Parent $PSScriptRoot
 Set-Location $ProjectDir
+$RustToolchain = "1.98.1"
+$NdkVersion = "27.3.13750724"
+$WorkDir = Join-Path ([IO.Path]::GetTempPath()) ("biobuzz-setup-" + [Guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 
-# ---------------------------------------------------------------- 1. JDK
-Say "Checking Java..."
-$java = Get-Command java -ErrorAction SilentlyContinue
-if (-not $java) {
-    Die "Java not found. Install a JDK 17+ (Temurin/Oracle) and re-run, or set JAVA_HOME."
-}
-$javaVersionRaw = (& java -version 2>&1 | Select-Object -First 1) -join ""
-if ($javaVersionRaw -match 'version "(\d+)') {
-    $javaMajor = [int]$Matches[1]
-} else {
-    $javaMajor = 0
-}
-if ($javaMajor -lt 17) {
-    Die "JDK 17+ required, found: $javaVersionRaw"
-}
-Ok $javaVersionRaw
+try {
+    Write-Host "======================================================================"
+    Write-Host " BioBuzz Rust/Android setup (Windows)"
+    Write-Host "======================================================================"
 
-if ($env:JAVA_HOME) {
-    Ok "JAVA_HOME=$env:JAVA_HOME"
-} else {
-    Warn "JAVA_HOME is not set. Android Studio usually sets it. If the build complains about the JDK, set JAVA_HOME to your JDK 17 folder."
-}
-
-# ------------------------------------------------------- 2. Android SDK
-Say "Locating the Android SDK..."
-$SdkDir = $env:ANDROID_HOME
-if (-not $SdkDir) { $SdkDir = $env:ANDROID_SDK_ROOT }
-
-if (-not $SdkDir) {
-    $candidates = @(
-        "$env:LOCALAPPDATA\Android\Sdk",
-        "$env:USERPROFILE\AppData\Local\Android\Sdk",
-        "C:\Android\Sdk"
-    )
-    foreach ($c in $candidates) {
-        if (Test-Path $c) { $SdkDir = $c; break }
+    Say "Checking JDK 17+..."
+    if ($env:JAVA_HOME) {
+        $env:Path = (Join-Path $env:JAVA_HOME "bin") + ";" + $env:Path
     }
-}
+    $java = Get-Command java -ErrorAction SilentlyContinue
+    if (-not $java) { Die "Install JDK 17 or newer, then re-run this script." }
+    $javaVersionRaw = (& java -version 2>&1 | Select-Object -First 1) -join ""
+    if ($javaVersionRaw -match 'version "(\d+)') {
+        $javaMajor = [int]$Matches[1]
+    } else {
+        Die "Could not parse Java version: $javaVersionRaw"
+    }
+    if ($javaMajor -lt 17) { Die "JDK 17+ is required; found: $javaVersionRaw" }
+    Ok $javaVersionRaw
 
-if (-not $SdkDir -and (Test-Path "local.properties")) {
-    $line = Select-String -Path "local.properties" -Pattern '^sdk\.dir=(.*)$' | Select-Object -First 1
-    if ($line) { $SdkDir = $line.Matches[0].Groups[1].Value -replace '\\:', ':' }
-}
+    Say "Checking Python 3 and the MSVC C++ toolchain..."
+    $Python = $null
+    $PythonVersion = $null
+    foreach ($name in @("python3.exe", "python.exe")) {
+        $candidate = Get-Command $name -ErrorAction SilentlyContinue
+        if ($candidate -and $candidate.Source -notmatch '\\WindowsApps\\') {
+            $version = & $candidate.Source --version 2>&1
+            if ($LASTEXITCODE -eq 0 -and "$version" -match '^Python 3\.') {
+                $Python = $candidate.Source
+                $PythonVersion = "$version"
+                break
+            }
+        }
+    }
+    if (-not $Python) {
+        Die 'Install Python 3 and open a new terminal. For example: winget install --id Python.Python.3.13 --scope user'
+    }
+    $env:BIOBUZZ_PYTHON3 = $Python
+    Ok $PythonVersion
 
-if (-not $SdkDir -or -not (Test-Path $SdkDir)) {
-    Warn "Android SDK not found automatically."
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+    $VcTools = $null
+    if (Test-Path $VsWhere) {
+        $VcTools = & $VsWhere -latest -products "*" -requires "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" -property installationPath 2>$null | Select-Object -First 1
+    }
+    if (-not $VcTools) {
+        Die 'Visual Studio C++ Build Tools are required. Install the Desktop development with C++ workload, or run: winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart"'
+    }
+    Ok "MSVC C++ Build Tools: $VcTools"
+
+    Say "Configuring rustup $RustToolchain and Android targets..."
+    $CargoDir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    $CargoBin = Join-Path $CargoDir "bin"
+    $env:Path = $CargoBin + ";" + $env:Path
+    $rustupCommand = Get-Command rustup -ErrorAction SilentlyContinue
+    $Rustup = if ($rustupCommand) { $rustupCommand.Source } else { $null }
+    if (-not $Rustup) {
+        $rustupUrl = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+            "https://win.rustup.rs/aarch64"
+        } else {
+            "https://win.rustup.rs/x86_64"
+        }
+        $rustupInstaller = Join-Path $WorkDir "rustup-init.exe"
+        Invoke-WebRequest -UseBasicParsing -Uri $rustupUrl -OutFile $rustupInstaller
+        $installer = Start-Process -FilePath $rustupInstaller -Wait -PassThru -ArgumentList @(
+            "-y", "--profile", "minimal", "--default-toolchain", "none"
+        )
+        if ($installer.ExitCode -ne 0) { Die "rustup-init failed with exit code $($installer.ExitCode)." }
+        $Rustup = Join-Path $CargoBin "rustup.exe"
+    }
+    if (-not (Test-Path $Rustup)) { Die "rustup installation completed but rustup.exe is unavailable." }
+    & $Rustup toolchain install $RustToolchain --profile minimal
+    Check-Native "Could not install Rust $RustToolchain."
+    & $Rustup target add aarch64-linux-android armv7-linux-androideabi --toolchain $RustToolchain
+    Check-Native "Could not install the Android Rust targets."
+    & $Rustup override set $RustToolchain --path $ProjectDir
+    Check-Native "Could not set the repository Rust toolchain."
+    $Cargo = Join-Path $CargoBin "cargo.exe"
+    if (-not (Test-Path $Cargo)) { Die "Expected the rustup Cargo shim at $Cargo." }
+    $env:BIORUST_CARGO = $Cargo
+    $env:RUSTUP_TOOLCHAIN = $RustToolchain
+    Ok (& $Cargo --version)
+    Ok "Repository override: $RustToolchain"
+
+    Say "Locating the Android SDK..."
+    $SdkDir = $null
+    if (Test-Path "local.properties") {
+        $line = Select-String -Path "local.properties" -Pattern '^sdk\.dir=(.*)$' | Select-Object -First 1
+        if ($line) {
+            $SdkDir = ($line.Matches[0].Groups[1].Value -replace '\\:', ':' -replace '\\ ', ' ')
+        }
+    }
+    if (-not $SdkDir) { $SdkDir = $env:ANDROID_HOME }
+    if (-not $SdkDir) { $SdkDir = $env:ANDROID_SDK_ROOT }
+    if (-not $SdkDir) {
+        foreach ($candidate in @("$env:LOCALAPPDATA\Android\Sdk", "C:\Android\Sdk")) {
+            if (Test-Path $candidate) { $SdkDir = $candidate; break }
+        }
+    }
+    if (-not $SdkDir) { $SdkDir = "$env:LOCALAPPDATA\Android\Sdk" }
+    New-Item -ItemType Directory -Path $SdkDir -Force | Out-Null
+    $env:ANDROID_HOME = $SdkDir
+    $env:ANDROID_SDK_ROOT = $SdkDir
+    Ok "Android SDK: $SdkDir"
+
+    if (Test-Path "local.properties") {
+        Ok "Keeping existing local.properties"
+    } else {
+        $propertySdk = ($SdkDir -replace '\\', '/') -replace ':', '\:'
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $lines = [string[]]@("# Local Android SDK path; do not commit.", "sdk.dir=$propertySdk")
+        [IO.File]::WriteAllLines((Join-Path $ProjectDir "local.properties"), $lines, $utf8NoBom)
+        Ok "Created local.properties"
+    }
+
+    $SdkManager = $null
+    foreach ($candidate in @(
+        (Join-Path $SdkDir "cmdline-tools/latest/bin/sdkmanager.bat"),
+        (Join-Path $SdkDir "cmdline-tools/bin/sdkmanager.bat")
+    )) {
+        if (Test-Path $candidate) { $SdkManager = $candidate; break }
+    }
+    if (-not $SdkManager) {
+        Say "Installing Android command-line tools..."
+        $toolsUrl = "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip"
+        $toolsZip = Join-Path $WorkDir "command-line-tools.zip"
+        $toolsUnpacked = Join-Path $WorkDir "unpacked"
+        Invoke-WebRequest -UseBasicParsing -Uri $toolsUrl -OutFile $toolsZip
+        Expand-Archive -Path $toolsZip -DestinationPath $toolsUnpacked
+        $latestTools = Join-Path $SdkDir "cmdline-tools/latest"
+        New-Item -ItemType Directory -Path $latestTools -Force | Out-Null
+        Copy-Item -Path (Join-Path $toolsUnpacked "cmdline-tools/*") -Destination $latestTools -Recurse -Force
+        $SdkManager = Join-Path $latestTools "bin/sdkmanager.bat"
+    }
+    if (-not (Test-Path $SdkManager)) { Die "sdkmanager.bat is unavailable at $SdkManager." }
+    Ok "sdkmanager: $SdkManager"
+
+    Say "Accepting Android SDK licenses..."
+    1..100 | ForEach-Object { "y" } | & $SdkManager "--sdk_root=$SdkDir" --licenses | Out-Null
+    Check-Native "Could not accept Android SDK licenses."
+
+    Say "Installing SDK Platform 30, Platform-Tools, Build-Tools, and NDK $NdkVersion..."
+    Warn "The first NDK download is several gigabytes and can take a while."
+    & $SdkManager "--sdk_root=$SdkDir" "platform-tools" "platforms;android-30" "build-tools;30.0.3" "ndk;$NdkVersion"
+    Check-Native "Could not install the required Android SDK packages."
+    if (-not (Test-Path (Join-Path $SdkDir "ndk/$NdkVersion"))) { Die "NDK $NdkVersion was not installed correctly." }
+    Ok "NDK $NdkVersion installed"
+
+    Say "Building the APK and running Java + Rust tests..."
+    & "$ProjectDir\gradlew.bat" :TeamCode:assembleDebug :TeamCode:testDebugUnitTest :TeamCode:cargoTest --console=plain
+    Check-Native "Build or tests failed. Review the first error above."
+    $Apk = Join-Path $ProjectDir "TeamCode/build/outputs/apk/debug/TeamCode-debug.apk"
+    if (-not (Test-Path $Apk)) { Die "Build succeeded but the APK is missing." }
+    Ok "APK: $Apk"
+
     Write-Host ""
-    Write-Host "  Install it with one of:"
-    Write-Host "    winget install Google.AndroidStudio   (then use the SDK Manager)"
-    Write-Host "    OR download command-line tools from"
-    Write-Host "       https://developer.android.com/studio#command-line-tools-only"
-    Write-Host ""
-    $SdkDir = Read-Host "  Path to your Android SDK (blank to quit)"
-    if (-not $SdkDir) { Die "No SDK path given." }
+    Write-Host "======================================================================"
+    Write-Host " SETUP COMPLETE" -ForegroundColor Green
+    Write-Host "======================================================================"
+    Write-Host "Connect the Control Hub with a USB data cable, then run:"
+    Write-Host "  powershell -ExecutionPolicy Bypass -File scripts\deploy_to_hub.ps1 -Wait"
+    Write-Host "Android Studio can now open this folder without additional Cargo configuration."
+} finally {
+    Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-# Normalize to forward slashes, which Gradle prefers.
-$SdkDir = $SdkDir -replace '\\', '/'
-Ok "Android SDK: $SdkDir"
-
-# --------------------------------------------------------- 3. local.properties
-Say "Writing local.properties..."
-# On Windows a colon in the path must be escaped for Java properties.
-$escaped = $SdkDir -replace ':', '\:'
-"# Generated by scripts/setup-windows.ps1 - do not commit this file." | Out-File -Encoding utf8 "local.properties"
-"sdk.dir=$escaped" | Out-File -Encoding utf8 -Append "local.properties"
-Ok "local.properties -> sdk.dir=$escaped"
-
-# ------------------------------------------------------------- 4. adb
-Say "Checking adb..."
-$adb = Join-Path $SdkDir "platform-tools/adb.exe"
-if (Test-Path $adb) {
-    Ok "adb found: $adb"
-    & $adb devices -l 2>$null | ForEach-Object { Write-Host "    $_" }
-} else {
-    Warn "adb not found at $adb (the Control Hub USB tools). Install 'Android SDK Platform-Tools'."
-}
-
-# ------------------------------------------------------ 5. SDK components
-Say "Checking required SDK components..."
-$sdkmanager = Join-Path $SdkDir "cmdline-tools/latest/bin/sdkmanager.bat"
-if (Test-Path $sdkmanager) {
-    Ok "sdkmanager found"
-} else {
-    Warn "sdkmanager not found — open Android Studio > SDK Manager and install:"
-    Warn "    Android SDK Platform 30, Android SDK Build-Tools 30.0.3, Platform-Tools"
-}
-
-# ------------------------------------------------------ 6. build + test
-Say "Building and running unit tests (first build downloads dependencies, be patient)..."
-& "$ProjectDir\gradlew.bat" :TeamCode:assembleDebug :TeamCode:test --console=plain
-if ($LASTEXITCODE -ne 0) { Die "Build failed. Scroll up for the first error." }
-Ok "Build succeeded, tests passed"
-
-Write-Host ""
-Write-Host "======================================================================"
-Write-Host " SETUP COMPLETE"
-Write-Host "======================================================================"
-Write-Host "Next steps:"
-Write-Host "  1. Open the project in Android Studio (File > Open > this folder)."
-Write-Host "  2. Plug the Control Hub into this PC with a USB-C data cable."
-Write-Host "  3. Run:  powershell -ExecutionPolicy Bypass -File scripts\deploy_to_hub.ps1"
-Write-Host "  4. On the robot, run the 'PRE-FLIGHT CHECK' OpMode."
-Write-Host ""

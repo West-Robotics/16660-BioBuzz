@@ -20,6 +20,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_DIR"
 
+CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+if [ -x "$CARGO_DIR/bin/cargo" ]; then
+    export PATH="$CARGO_DIR/bin:$PATH"
+    export BIORUST_CARGO="$CARGO_DIR/bin/cargo"
+    export RUSTUP_TOOLCHAIN="1.98.1"
+fi
+if command -v python3 >/dev/null 2>&1; then
+    export BIOBUZZ_PYTHON3="${BIOBUZZ_PYTHON3:-$(command -v python3)}"
+fi
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 say()  { echo -e "${BLUE}==>${NC} $*"; }
 ok()   { echo -e "${GREEN}  OK${NC} $*"; }
@@ -36,9 +46,15 @@ echo "======================================================================"
 # ---------------------------------------------------------- 1. locate adb
 say "Locating adb..."
 ADB=""
-if [ -f local.properties ]; then
+SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/platform-tools/adb" ]; then
+    ADB="$SDK_DIR/platform-tools/adb"
+fi
+if [ -z "$ADB" ] && [ -f local.properties ]; then
     SDK_DIR="$(sed -n 's/^sdk\.dir=//p' local.properties | head -1)"
     SDK_DIR="${SDK_DIR//\\:/:}"
+    SDK_DIR="${SDK_DIR//\\ / }"
+    SDK_DIR="${SDK_DIR//\\\\/\\}"
     if [ -x "$SDK_DIR/platform-tools/adb" ]; then
         ADB="$SDK_DIR/platform-tools/adb"
     fi
@@ -61,7 +77,7 @@ ok "APK: $APK"
 # -------------------------------------------------------- 3. find device
 say "Looking for the Control Hub..."
 find_device() {
-    "$ADB" devices | grep -qE "^[0-9a-f]+[[:space:]]+device"
+    "$ADB" devices | grep -qE "^[^[:space:]]+[[:space:]]+device[[:space:]]*$"
 }
 
 if find_device; then
@@ -79,6 +95,11 @@ elif [ "$WAIT_FOR_DEVICE" -eq 1 ]; then
     find_device || die "No Control Hub appeared after 10 minutes. Check the cable and USB port."
 else
     die "No Control Hub found on USB. Plug it in with a USB-C DATA cable, or run with --wait to wait for it."
+fi
+
+DEVICE_COUNT="$("$ADB" devices | grep -cE "^[^[:space:]]+[[:space:]]+device[[:space:]]*$" || true)"
+if [ "${DEVICE_COUNT:-0}" -gt 1 ] && [ -z "${ANDROID_SERIAL:-}" ]; then
+    die "Multiple Android devices found. Set ANDROID_SERIAL to the Control Hub serial and re-run."
 fi
 
 "$ADB" devices -l | sed 's/^/    /'

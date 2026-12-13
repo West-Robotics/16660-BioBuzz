@@ -45,7 +45,7 @@ Do NOT start by tuning. Tuning is the LAST step, and it is optional.
 
 | Goal | Command |
 |------|---------|
-| Set up the project on a new computer | `bash scripts/setup-mac.sh` (Windows: `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1`) |
+| Set up the project on a new computer | `bash scripts/setup.sh` (Windows: `powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1`) |
 | Flash the robot | `bash scripts/deploy_to_hub.sh` (Windows: `powershell -ExecutionPolicy Bypass -File scripts\deploy_to_hub.ps1`) |
 | Check the robot is ready | Run the **PRE-FLIGHT CHECK** OpMode on the Driver Station |
 
@@ -141,7 +141,7 @@ Print this page. Follow it top to bottom.
 ## 1.1 Before you leave for the venue
 
 - [ ] Laptop charged. Bring the **USB-C data cable** (not a charge-only cable).
-- [ ] Laptop has the project: `bash scripts/setup-mac.sh` (or Windows script).
+- [ ] Laptop has the project: `bash scripts/setup.sh` (or Windows script).
 - [ ] Robot battery charged, and a **spare battery** packed.
 - [ ] Know how to get the robot onto the field (wheelie cart, not carrying it).
 
@@ -207,68 +207,88 @@ Everything else is a test or diagnostic.
 
 # Chapter 2: Computer Setup from a Fresh Clone
 
-## 2.1 Why this chapter exists
+## 2.1 What the setup scripts install
 
-The single most common reason "the code only works on my computer" is
-`local.properties`. It holds the path to the Android SDK, it is specific to
-each computer, and it is **not in git** (on purpose — see `.gitignore`).
-Every new computer needs it generated. The setup scripts do that for you.
+Install **JDK 17 or newer**, **Python 3**, and a **host C/C++ toolchain** first.
+macOS uses Xcode Command Line Tools, Linux uses its normal C compiler package, and
+Windows requires Visual Studio Build Tools with **Desktop development with C++**.
+The scripts check these prerequisites before downloading anything, then handle the
+remaining project-specific setup that Android Studio does not configure for this
+branch:
 
-## 2.2 What you need
+| Component | Version | Purpose |
+|-----------|---------|---------|
+| Rust through **rustup** | 1.98.1 | Compiles the robot logic; do not substitute a Homebrew/system `rustc` |
+| Rust Android targets | `aarch64-linux-android`, `armv7-linux-androideabi` | Produces both FTC-compatible native libraries |
+| Android SDK | Platform 30, Build-Tools 30.0.3, Platform-Tools | Builds the app and provides `adb` |
+| Android NDK | **27.3.13750724** | Links the native libraries with 16 KB page alignment |
 
-| Tool | Version | Notes |
-|------|---------|-------|
-| JDK | 17 or newer | The build refuses to run on older |
-| Android SDK | Platform 30, Build-Tools 30.0.3, Platform-Tools | Platform-Tools is what talks to the robot |
-| Git | any recent | Only needed the first time |
-| The project | — | From `git clone` |
+The first run downloads several gigabytes, mostly the NDK, and then builds the APK
+and runs both Java and Rust tests. Keep several gigabytes of additional disk space
+available for Gradle and Rust build outputs. Later runs reuse installed components.
 
-## 2.3 macOS
+macOS and Linux use the same `bash scripts/setup.sh` command; it detects the OS
+automatically. The old `setup-mac.sh` and `setup-linux.sh` commands remain as aliases.
+
+The scripts create `local.properties` when it is missing and preserve an existing
+one. They also set a repository-scoped rustup override, so terminal builds and
+Android Studio use the same toolchain without changing your global Rust default.
+
+## 2.2 macOS
 
 ```bash
-git clone <repo-url>
+git clone --branch worktree-rust-rewrite https://github.com/West-Robotics/16660-BioBuzz.git
 cd 16660-BioBuzz
-bash scripts/setup-mac.sh
+bash scripts/setup.sh
 ```
 
-The script:
-1. Checks Java is 17+.
-2. Finds your SDK (`~/Library/Android/sdk` is the normal place).
-3. Writes `local.properties`.
-4. Checks `adb` and the SDK components.
-5. Builds and runs the tests.
+If Java is missing, install a JDK with `brew install openjdk@17` or use the JDK
+bundled with Android Studio; setup discovers both Homebrew's versioned JDK and
+Android Studio's bundled JDK automatically. Use `xcode-select --install` for the
+host compiler and `brew install python@3.13` if Python 3 is missing. Gradle checks
+both standard and Homebrew Python locations, including when Android Studio is
+launched from Finder or Dock. If Android SDK command-line tools are absent, the
+script downloads them into `~/Library/Android/sdk` automatically.
 
-**If the SDK is not found** it asks you for the path. Install Android Studio
-from <https://developer.android.com/studio> if you do not have it, then let
-the SDK Manager install the components listed above.
-
-## 2.4 Windows
+## 2.3 Windows
 
 ```powershell
-git clone <repo-url>
+git clone --branch worktree-rust-rewrite https://github.com/West-Robotics/16660-BioBuzz.git
 cd 16660-BioBuzz
 powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1
 ```
 
-If PowerShell refuses to run the script, that is the execution policy. The
-`-ExecutionPolicy Bypass` flag above handles it. If you get "cannot find
-gradlew", make sure you are in the project folder (the folder containing
-`settings.gradle`).
+If Java is missing, `winget install EclipseAdoptium.Temurin.17.JDK` installs a
+suitable JDK. If Python 3 is missing, run
+`winget install --id Python.Python.3.13 --scope user`. A fresh Windows machine
+also needs the MSVC compiler for host-side Rust tests and build scripts; install
+Visual Studio Build Tools with **Desktop development with C++**, or run:
 
-**Windows note:** the SDK path contains a colon (`C:\Users\...`), which Java
-properties files treat specially. The script escapes it automatically
-(`C\:\\Users\\...`). If you write `local.properties` by hand, escape the
-colon or the build fails with a confusing "SDK location not found".
-
-## 2.5 Linux
-
-```bash
-git clone <repo-url>
-cd 16660-BioBuzz
-bash scripts/setup-linux.sh
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart"
 ```
 
-Extra on Linux: you may need USB permission rules for the Control Hub:
+Open a new terminal after installing these prerequisites. The setup script downloads
+Android command-line tools when necessary, escapes the SDK path correctly in
+`local.properties`, and writes that file without a UTF-8 BOM.
+
+The `-ExecutionPolicy Bypass` option applies only to this script invocation; it
+does not permanently change the computer's PowerShell policy.
+
+## 2.4 Linux
+
+```bash
+git clone --branch worktree-rust-rewrite https://github.com/West-Robotics/16660-BioBuzz.git
+cd 16660-BioBuzz
+bash scripts/setup.sh
+```
+
+On Debian/Ubuntu, run
+`sudo apt install openjdk-17-jdk build-essential python3 curl unzip`. On Fedora,
+run `sudo dnf install java-17-openjdk-devel gcc python3 curl unzip`. These provide
+Java, the host C compiler, Python 3, and the download tools.
+
+If `adb devices` shows the hub but cannot access it, add USB permission rules:
 
 ```bash
 echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666"' \
@@ -276,29 +296,36 @@ echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666"' \
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-## 2.6 Verifying the setup worked
+Reconnect the hub after installing the rules.
+
+## 2.5 Verifying or repeating a build
 
 ```bash
-./gradlew :TeamCode:assembleDebug :TeamCode:test
+./gradlew :TeamCode:assembleDebug :TeamCode:testDebugUnitTest :TeamCode:cargoTest
 ```
 
-You want:
-- `BUILD SUCCESSFUL`
-- 50 tests, 0 failures.
+The setup is complete only when Gradle prints `BUILD SUCCESSFUL` and
+`TeamCode/build/outputs/apk/debug/TeamCode-debug.apk` exists. To install it, run
+`bash scripts/deploy_to_hub.sh --wait` on macOS/Linux or the equivalent PowerShell
+deployment command on Windows.
 
-If the build fails, the first `e:` line in the output is the actual error.
-Everything after it is noise.
-
-## 2.7 Common setup problems
+## 2.6 Common setup problems
 
 | Error message | Cause | Fix |
 |---------------|-------|-----|
-| `SDK location not found` | `local.properties` missing or wrong | Run the setup script |
-| `Unsupported class file major version` | Java too old | Install JDK 17+, set `JAVA_HOME` |
-| `Could not resolve all artifacts` | No network, or a proxy | Check network; retry |
+| `SDK location not found` | `local.properties` is missing or its `sdk.dir` points to the wrong SDK | Run the setup script; if it preserves an incorrect existing path, correct `sdk.dir` |
+| `NDK not found` or an NDK version mismatch | NDK 27.3 is absent | Run the setup script, which installs `ndk;27.3.13750724` |
+| `Cargo was not found` | rustup is not installed or Android Studio cannot see it | Run the setup script; Gradle also checks `CARGO_HOME` and `~/.cargo/bin/cargo` directly |
+| `Rust 1.98.1 is unavailable` | The pinned rustup toolchain is missing | Run the setup script; do not substitute a system/Homebrew toolchain |
+| `Python 3 was not found` | The Rust Android plugin cannot find its linker-wrapper interpreter | Install Python 3 as described for your OS, restart Android Studio, and re-run setup |
+| `linker 'cc' not found`, missing `clang`, or an MSVC linker error | Host Rust tests and build scripts need a native compiler | Install Xcode CLT, `build-essential`/`gcc`, or Visual Studio's Desktop development with C++ workload |
+| `found crate std compiled by an incompatible version` | A Homebrew/system `rustc` was mixed with rustup targets | Use the setup/deploy scripts, which select the rustup shim explicitly |
+| `unsupported target` or missing Android Rust standard library | Android targets are absent | `rustup target add aarch64-linux-android armv7-linux-androideabi --toolchain 1.98.1` |
+| `Unsupported class file major version` | Java is too old | Install JDK 17+ and set `JAVA_HOME` |
+| `Could not resolve all artifacts` | Network or proxy problem | Check the connection and retry |
 | `Permission denied` on `gradlew` | Clone lost the executable bit | `chmod +x gradlew` |
-| `adb: command not found` | Platform-Tools not installed or not on PATH | The scripts use the SDK path directly, so this only affects manual `adb` use |
-| `Gradle daemon journal locked` | Two Gradle runs at once | `./gradlew --stop`, then retry |
+| `adb: command not found` | Platform-Tools is not on your shell PATH | Setup/deploy use the SDK's `adb` directly; manual use is `$ANDROID_HOME/platform-tools/adb` |
+| Multiple devices during deployment | More than one authorized Android device is connected | Set `ANDROID_SERIAL` to the hub serial shown by `adb devices` |
 
 ---
 
@@ -340,6 +367,24 @@ What the script does, and what each step means:
 the file was copied. If the app crashes the instant it starts, the robot is
 running the OLD code (or nothing) and you will not know. The script checks the
 process ID and scans logcat for crashes.
+
+### Using the Android Studio Run button
+
+The repository includes a shared **Control Hub** run configuration in
+`.run/Control Hub.run.xml`. After opening or re-syncing the project:
+
+1. Select **Control Hub** in the run-configuration dropdown.
+2. Select the connected Control Hub in the device dropdown.
+3. Click **Run**.
+
+Android Studio builds the Rust libraries and Java adapters, installs the debug APK,
+launches the Robot Controller activity, and opens Logcat. No deployment script is
+needed during normal edit-run iterations. If **Control Hub** is not visible, use
+**File > Sync Project with Gradle Files**; the fixed Gradle root name `BioBuzz`
+keeps the configuration valid regardless of the checkout folder name.
+
+The deployment scripts remain useful for first-time setup and for their explicit
+post-launch process/crash checks.
 
 ## 3.3 The cable (the #1 cause of "it won't connect")
 
@@ -1663,11 +1708,13 @@ code runs.
 ```
 16660-BioBuzz/
 ├── build.gradle / build.common.gradle / build.dependencies.gradle
-├── settings.gradle                    # Includes :FtcRobotController, :TeamCode
+├── settings.gradle                    # Stable BioBuzz root; includes :FtcRobotController, :TeamCode
+├── .run/Control Hub.run.xml           # Android Studio build + install + launch configuration
 ├── local.properties                   # YOUR SDK path — gitignored, generated by setup scripts
 ├── scripts/                           # setup + deploy for macOS, Linux, Windows
-│   ├── setup-mac.sh
-│   ├── setup-linux.sh
+│   ├── setup.sh                       # Universal macOS/Linux setup
+│   ├── setup-unix.sh                  # Shared Unix implementation
+│   ├── setup-mac.sh / setup-linux.sh  # Backward-compatible aliases
 │   ├── setup-windows.ps1
 │   ├── deploy_to_hub.sh
 │   └── deploy_to_hub.ps1

@@ -2,6 +2,15 @@ import org.gradle.internal.os.OperatingSystem
 
 def rustDir = file('rust')
 def rustTargets = ['arm64', 'arm']
+def rustToolchain = '1.98.1'
+def executableSuffix = OperatingSystem.current().isWindows() ? '.exe' : ''
+def cargoHome = System.getenv('CARGO_HOME') ?:
+        new File(System.getProperty('user.home'), '.cargo').absolutePath
+def pathEntries = System.getenv('PATH')?.split(java.util.regex.Pattern.quote(File.pathSeparator)) ?: []
+def findOnPath = { String executableName ->
+    pathEntries.collect { new File(it, executableName) }
+            .find { it.isFile() && it.canExecute() }?.absolutePath
+}
 
 def resolveCargo = {
     def configured = System.getenv('BIORUST_CARGO') ?:
@@ -13,16 +22,88 @@ def resolveCargo = {
         }
         return executable.absolutePath
     }
-    def path = System.getenv('PATH')?.split(java.util.regex.Pattern.quote(File.pathSeparator))
-    def found = path?.collect { new File(it, OperatingSystem.current().isWindows() ? 'cargo.exe' : 'cargo') }
-            ?.find { it.isFile() && it.canExecute() }
-    if (!found) {
-        throw new GradleException('Cargo was not found. Install Rust or set BIORUST_CARGO/RUST_ANDROID_GRADLE_CARGO_COMMAND to its executable.')
+    def rustupCargo = new File(cargoHome, "bin/cargo${executableSuffix}")
+    if (rustupCargo.isFile() && rustupCargo.canExecute()) {
+        return rustupCargo.absolutePath
     }
-    found.absolutePath
+    def found = findOnPath("cargo${executableSuffix}")
+    if (!found) {
+        throw new GradleException('Cargo was not found. Run the setup script for your OS or set BIORUST_CARGO to the rustup Cargo shim.')
+    }
+    found
 }
 
 def cargoExecutable = resolveCargo()
+def rustupExecutable = {
+    def candidates = [
+            new File(cargoExecutable).parentFile,
+            new File(cargoHome, 'bin')
+    ].collect { new File(it, "rustup${executableSuffix}") }
+    def executable = candidates.find { it.isFile() && it.canExecute() }?.absolutePath ?:
+            findOnPath("rustup${executableSuffix}")
+    if (!executable) {
+        throw new GradleException('rustup was not found. Run the setup script for your OS.')
+    }
+    executable
+}()
+
+def rustcExecutable = {
+    def process = new ProcessBuilder([
+            rustupExecutable, 'which', 'rustc', '--toolchain', rustToolchain
+    ]).redirectErrorStream(true).start()
+    def output = process.inputStream.getText('UTF-8').trim()
+    def exitCode = process.waitFor()
+    def location = output.readLines().findAll { !it.trim().isEmpty() }?.last()?.trim()
+    if (exitCode != 0 || !location) {
+        throw new GradleException("Rust ${rustToolchain} is unavailable. Run the setup script for your OS. ${output}")
+    }
+    new File(location).absolutePath
+}()
+
+def pythonExecutable = {
+    def configured = System.getenv('BIOBUZZ_PYTHON3') ?: System.getenv('RUST_ANDROID_GRADLE_PYTHON_COMMAND')
+    def candidates = []
+    if (configured) {
+        def configuredFile = new File(configured)
+        candidates.add(configuredFile.isFile() ? configuredFile.absolutePath : findOnPath(configured))
+    } else {
+        def windows = OperatingSystem.current().isWindows()
+        def pathNames = windows ? ['python3.exe', 'python.exe'] : ['python3']
+        candidates.addAll(pathNames.collect { findOnPath(it) })
+        if (!windows) {
+            candidates.addAll([
+                    '/opt/homebrew/bin/python3',
+                    '/usr/local/bin/python3',
+                    '/opt/homebrew/opt/python@3.13/bin/python3.13',
+                    '/usr/local/opt/python@3.13/bin/python3.13',
+                    '/usr/bin/python3',
+                    '/bin/python3'
+            ])
+        }
+    }
+    def executable = candidates.findAll { it != null }.find { candidate ->
+        def candidateFile = new File(candidate)
+        if (!candidateFile.isFile() || !candidateFile.canExecute()) {
+            return false
+        }
+        def normalizedPath = candidateFile.absolutePath.replace('\\', '/').toLowerCase()
+        if (OperatingSystem.current().isWindows() && normalizedPath.contains('/windowsapps/')) {
+            return false
+        }
+        try {
+            def process = new ProcessBuilder([candidateFile.absolutePath, '--version'])
+                    .redirectErrorStream(true).start()
+            def output = process.inputStream.getText('UTF-8')
+            return process.waitFor() == 0 && output.readLines().any { it.startsWith('Python 3.') }
+        } catch (IOException ignored) {
+            return false
+        }
+    }
+    if (!executable) {
+        throw new GradleException('Python 3 was not found. Run the setup script for your OS or set BIOBUZZ_PYTHON3.')
+    }
+    new File(executable).absolutePath
+}()
 def extraRustFlags = System.getenv('RUSTFLAGS') ?: ''
 def androidRustFlags = "${extraRustFlags} -C link-arg=-Wl,-z,max-page-size=16384".trim()
 
@@ -37,6 +118,9 @@ cargo {
     targets = rustTargets
     apiLevel = 24
     cargoCommand = cargoExecutable
+    rustcCommand = rustcExecutable
+    rustupChannel = rustToolchain
+    pythonCommand = pythonExecutable
     features {
         defaultAnd('android')
     }
@@ -116,5 +200,6 @@ tasks.register('cargoTest', Exec) {
         include 'Cargo.lock'
         include 'src/**/*.rs'
     })
-    commandLine cargoExecutable, 'test', '--manifest-path', file("${rustDir}/Cargo.toml").absolutePath
+    environment 'RUSTUP_TOOLCHAIN', rustToolchain
+    commandLine cargoExecutable, "+${rustToolchain}", 'test', '--manifest-path', file("${rustDir}/Cargo.toml").absolutePath
 }
