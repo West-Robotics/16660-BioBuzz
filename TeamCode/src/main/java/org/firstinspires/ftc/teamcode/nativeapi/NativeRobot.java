@@ -79,10 +79,10 @@ public final class NativeRobot {
             reportAdapterError("bulk-cache setup", error);
         }
 
-        frontLeft = motor(hardwareMap, FRONT_LEFT, false, DcMotor.ZeroPowerBehavior.BRAKE);
-        backLeft = motor(hardwareMap, BACK_LEFT, false, DcMotor.ZeroPowerBehavior.BRAKE);
-        backRight = motor(hardwareMap, BACK_RIGHT, true, DcMotor.ZeroPowerBehavior.BRAKE);
-        frontRight = motor(hardwareMap, FRONT_RIGHT, true, DcMotor.ZeroPowerBehavior.BRAKE);
+        frontLeft = driveMotor(hardwareMap, FRONT_LEFT, "frontLeft", false);
+        backLeft = driveMotor(hardwareMap, BACK_LEFT, "backLeft", false);
+        backRight = driveMotor(hardwareMap, BACK_RIGHT, "backRight", true);
+        frontRight = driveMotor(hardwareMap, FRONT_RIGHT, "frontRight", true);
         flywheelLeft = motor(hardwareMap, FLYWHEEL_LEFT, false, DcMotor.ZeroPowerBehavior.FLOAT);
         flywheelRight = motor(hardwareMap, FLYWHEEL_RIGHT, true, DcMotor.ZeroPowerBehavior.FLOAT);
         intake = intakeMotor(hardwareMap);
@@ -305,6 +305,15 @@ public final class NativeRobot {
         }
         pendingShotModel.addTo(input);
         pendingShotModel = null;
+    }
+
+    private DcMotorEx driveMotor(
+            HardwareMap hardwareMap, String name, String alias, boolean reversed) {
+        DcMotorEx configured = motor(
+                hardwareMap, name, reversed, DcMotor.ZeroPowerBehavior.BRAKE);
+        return configured != null
+                ? configured
+                : motor(hardwareMap, alias, reversed, DcMotor.ZeroPowerBehavior.BRAKE);
     }
 
     private DcMotorEx motor(

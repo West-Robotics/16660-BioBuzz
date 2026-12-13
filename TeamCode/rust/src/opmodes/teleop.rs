@@ -493,12 +493,12 @@ pub struct BioBuzzTeleOp {
     escape_start_pose: Option<RobotPose>,
     pin_timer_nanos: i64,
     last_escape_nanos: i64,
-    use_jj_drive: bool,
+    raw_stick_drive: bool,
     field_centric: bool,
     pose_hold: bool,
     still_pose: Option<RobotPose>,
     anchor_pose: Option<RobotPose>,
-    last_jj_toggle: bool,
+    last_raw_drive_toggle: bool,
     last_stall_reset: bool,
     last_preview_toggle: bool,
     last_intake_toggle: bool,
@@ -531,12 +531,12 @@ impl BioBuzzTeleOp {
             escape_start_pose: None,
             pin_timer_nanos: 0,
             last_escape_nanos: 0,
-            use_jj_drive: false,
+            raw_stick_drive: false,
             field_centric: globals::TELEOP_FIELD_CENTRIC_DEFAULT,
             pose_hold: globals::TELEOP_POSE_HOLD_DEFAULT,
             still_pose: None,
             anchor_pose: None,
-            last_jj_toggle: false,
+            last_raw_drive_toggle: false,
             last_stall_reset: false,
             last_preview_toggle: false,
             last_intake_toggle: false,
@@ -574,8 +574,8 @@ impl BioBuzzTeleOp {
         self.escape_phase
     }
 
-    pub fn use_jj_drive(&self) -> bool {
-        self.use_jj_drive
+    pub fn raw_stick_drive(&self) -> bool {
+        self.raw_stick_drive
     }
 
     pub fn field_centric(&self) -> bool {
@@ -675,10 +675,10 @@ impl BioBuzzTeleOp {
         }
         self.last_left_stick_button = pad.left_stick_button;
         self.last_right_stick_button = pad.right_stick_button;
-        if pad.y && !self.last_jj_toggle {
-            self.use_jj_drive = !self.use_jj_drive;
+        if pad.y && !self.last_raw_drive_toggle {
+            self.raw_stick_drive = !self.raw_stick_drive;
         }
-        self.last_jj_toggle = pad.y;
+        self.last_raw_drive_toggle = pad.y;
         if pad.dpad_up && !self.last_preview_toggle && input.hardware.vision() {
             output.set_preview_enabled = Some(!input.preview_enabled);
         }
@@ -1004,13 +1004,13 @@ impl BioBuzzTeleOp {
         let mut pose_hold_paused = false;
         if pose.is_none()
             || !self.pose_hold
-            || self.use_jj_drive
+            || self.raw_stick_drive
             || !idle_drive
             || self.intervention_lockout.tripped
         {
             self.pose_hold_budget.allowed(false, now);
         }
-        if self.use_jj_drive {
+        if self.raw_stick_drive {
             drive = raw;
         } else if let (Some(current), true) = (pose, self.pose_hold) {
             if idle_drive {
@@ -1341,11 +1341,11 @@ impl BioBuzzTeleOp {
         if let Some(local) = input.localization.as_ref() {
             lines.push(Telemetry::text(
                 "Drive mode",
-                if self.use_jj_drive {
-                    "JJ (raw stick) | Y toggles".to_owned()
+                if self.raw_stick_drive {
+                    "RAW STICK | Y toggles".to_owned()
                 } else {
                     format!(
-                        "{}{} | LStkBtn toggles | RStkBtn hold {} | Y = JJ",
+                        "{}{} | LStkBtn toggles | RStkBtn hold {} | Y = raw",
                         if self.field_centric {
                             "FIELD-CENTRIC"
                         } else {
@@ -1864,7 +1864,7 @@ mod tests {
     }
 
     #[test]
-    fn jj_mode_uses_raw_sticks_but_tilt_is_the_final_gate() {
+    fn raw_drive_mode_uses_sticks_but_tilt_is_the_final_gate() {
         let mut op = started();
         let mut world = TestWorld::default();
         let mut shot = TestShot(3_000.0);
@@ -1876,7 +1876,7 @@ mod tests {
         input.tipping = true;
         input.tilt_deg = 40.0;
         let output = op.update(&input, &mut world, &mut shot);
-        assert!(op.use_jj_drive());
+        assert!(op.raw_stick_drive());
         assert_eq!(output.drive, DriveCommand::ZERO);
         input.now_nanos += 20_000_000;
         input.tipping = false;

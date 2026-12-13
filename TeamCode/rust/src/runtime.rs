@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::autonomy::{AutonomyModelAdapter, Sighting};
 use crate::batch::{Batch, BatchBuilder};
 use crate::blackbox::{self, FrameGrabProcessor, JpegFrameEncoder, JsonValue};
+use crate::driveconfig;
 use crate::engine::Engine;
 use crate::globals::{self, NnMode};
 use crate::hardware::{
@@ -13,7 +14,7 @@ use crate::hardware::{
 use crate::hive_scoring::{HiveTarget, ShooterModel};
 use crate::motors::{
     FlyWheel, Loader, LoaderPhase, MotorReadError, PickupCurrentSensor, ShotDetector,
-    VelocityConstants, ZeroPowerBehavior,
+    ZeroPowerBehavior,
 };
 use crate::neural::{NeuralReferee, ShotPredictor};
 use crate::opmodes::autonomous::{
@@ -24,10 +25,11 @@ use crate::opmodes::autonomous::{
 };
 use crate::opmodes::teleop::self_play::{BioBuzzSelfPlay, SelfPlayInput, SelfPlayOutput};
 use crate::opmodes::teleop::{
-    BioBuzzTeleOp, FlywheelFrame, Gamepad, IntakeCommand, IntakeCommand as SelfPlayIntakeCommand,
-    LoaderCommand, LoaderCommand as SelfPlayLoaderCommand, LoaderFrame, LocalizationFrame,
-    LogValue, RelativeTarget, RelativeTarget as SelfPlayRelativeTarget, RobotPose, ShotModel,
-    TeleOpInput, TeleOpOutput, Telemetry,
+    BioBuzzTeleOp, DriveCommand, FlywheelFrame, Gamepad, IntakeCommand,
+    IntakeCommand as SelfPlayIntakeCommand, LoaderCommand, LoaderCommand as SelfPlayLoaderCommand,
+    LoaderFrame, LocalizationFrame, LogValue, RelativeTarget,
+    RelativeTarget as SelfPlayRelativeTarget, RobotPose, ShotModel, TeleOpInput, TeleOpOutput,
+    Telemetry,
 };
 use crate::roadrunner::mecanum_drive::{
     Action, ActionFrame, MecanumDrive, MotorPower, SequentialAction,
@@ -120,7 +122,6 @@ struct Runtime {
     flywheel: FlyWheel,
     loader: Loader,
     shot_detector: ShotDetector,
-    drive_wheel_rpm: [Option<f64>; 4],
     intake_jam: IntakeJamGuard<IntakeState>,
     pickup: PickupCurrentSensor,
     intake_spinning: bool,
@@ -156,7 +157,6 @@ impl Runtime {
             flywheel: FlyWheel::new(false, false),
             loader: Loader::new(),
             shot_detector: ShotDetector::new(),
-            drive_wheel_rpm: [None; 4],
             intake_jam: IntakeJamGuard::new(IntakeState::default()),
             pickup: PickupCurrentSensor::new(),
             intake_spinning: false,
@@ -424,14 +424,6 @@ impl Runtime {
         hardware: &HardwareProbeReport,
         now: i64,
     ) -> Result<(), String> {
-        let wheel_ticks_per_second = [
-            optional_integer(batch, "ev.fl")?,
-            optional_integer(batch, "ev.bl")?,
-            optional_integer(batch, "ev.br")?,
-            optional_integer(batch, "ev.fr")?,
-        ];
-        self.drive_wheel_rpm = wheel_ticks_per_second
-            .map(|ticks| ticks.map(|value| value as f64 * 60.0 / globals::DRIVE_MOTOR_ENCODER_CPR));
         if self.flywheel.fly_wheel_left.is_some() != hardware.flywheel_left
             || self.flywheel.fly_wheel_right.is_some() != hardware.flywheel_right
         {
@@ -617,7 +609,7 @@ impl Runtime {
                 if output.idle_shot_detector {
                     self.shot_detector.idle();
                 }
-                commands.motor_power = self.teleop_drive_powers(output.drive.roadrunner_velocity());
+                commands.motor_power = Self::teleop_drive_powers(output.drive);
                 commands.commanded_velocity = output.commanded_velocity;
                 commands.intake_power = self.apply_teleop_intake(output.intake, now);
                 self.apply_loader(
@@ -951,17 +943,8 @@ impl Runtime {
             .map(|_| ())
     }
 
-    fn teleop_drive_powers(&mut self, velocity: PoseVelocity2d) -> MotorPower {
-        let normalized = self.drive_powers(velocity).all();
-        let constants = VelocityConstants::yellow_jacket(globals::DRIVE_MOTOR_MAX_RPM);
-        let [fl, bl, br, fr] = std::array::from_fn(|index| {
-            self.drive_wheel_rpm[index].map_or(normalized[index], |measured_rpm| {
-                constants.power(
-                    normalized[index] * globals::DRIVE_MOTOR_MAX_RPM,
-                    measured_rpm,
-                )
-            })
-        });
+    fn teleop_drive_powers(command: DriveCommand) -> MotorPower {
+        let [fl, fr, bl, br] = driveconfig::mix(command.forward, command.strafe, command.turn);
         MotorPower::new(fl, bl, br, fr)
     }
 
@@ -1571,47 +1554,27 @@ mod tests {
     }
 
     #[test]
-    fn teleop_velocity_feedback_does_not_change_open_loop_drive_powers() {
-        let mut runtime = Runtime::new(Mode::TeleOp(BioBuzzTeleOp::new()));
-        runtime
-            .run(&Batch::parse(&input().finish()).unwrap())
-            .unwrap();
-        let velocity = PoseVelocity2d::new(0.5, 0.0, 0.0);
-        let open_loop = runtime.drive_powers(velocity);
-        let normalized = open_loop.all();
-        runtime.drive_wheel_rpm =
-            normalized.map(|power| Some(power * globals::DRIVE_MOTOR_MAX_RPM));
-
-        let closed_loop = runtime.teleop_drive_powers(velocity).all();
-        let constants = VelocityConstants::yellow_jacket(globals::DRIVE_MOTOR_MAX_RPM);
+    fn teleop_uses_jj_open_loop_powers_in_motor_order() {
+        let powers = Runtime::teleop_drive_powers(DriveCommand {
+            forward: 0.8,
+            strafe: 0.3,
+            turn: -0.2,
+        })
+        .all();
+        let expected = [0.9 / 1.3, 0.3 / 1.3, 1.0, 0.7 / 1.3];
         for index in 0..4 {
-            let setpoint = normalized[index] * globals::DRIVE_MOTOR_MAX_RPM;
-            let expected = constants.power(setpoint, setpoint);
-            assert!((closed_loop[index] - expected).abs() < 1e-12);
-            assert!((closed_loop[index] - normalized[index]).abs() > 1e-6);
+            assert!((powers[index] - expected[index]).abs() < 1e-12);
         }
-        assert_eq!(runtime.drive_powers(velocity), open_loop);
     }
 
     #[test]
-    fn missing_wheel_velocity_uses_open_loop_power_for_only_that_wheel() {
-        let mut runtime = Runtime::new(Mode::TeleOp(BioBuzzTeleOp::new()));
-        runtime
-            .run(&Batch::parse(&input().finish()).unwrap())
-            .unwrap();
-        let velocity = PoseVelocity2d::new(0.5, 0.0, 0.0);
-        let normalized = runtime.drive_powers(velocity).all();
-        runtime.drive_wheel_rpm =
-            normalized.map(|power| Some(power * globals::DRIVE_MOTOR_MAX_RPM));
-        runtime.drive_wheel_rpm[0] = None;
-
-        let powers = runtime.teleop_drive_powers(velocity).all();
-        assert_eq!(powers[0], normalized[0]);
-        let constants = VelocityConstants::yellow_jacket(globals::DRIVE_MOTOR_MAX_RPM);
-        for index in 1..4 {
-            let setpoint = normalized[index] * globals::DRIVE_MOTOR_MAX_RPM;
-            assert_eq!(powers[index], constants.power(setpoint, setpoint));
-        }
+    fn teleop_full_stick_inputs_match_jj_test_opmode() {
+        let powers = Runtime::teleop_drive_powers(DriveCommand {
+            forward: 1.0,
+            strafe: 1.0,
+            turn: 1.0,
+        });
+        assert_eq!(powers.all(), [1.0, 1.0 / 3.0, 1.0 / 3.0, -1.0 / 3.0]);
     }
 
     #[test]
