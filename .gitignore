@@ -47,9 +47,11 @@ captures/
 .DS_Store
 
 # Keystore files
-# Uncomment the following lines if you do not want to check your keystore files in.
-#*.jks
-#*.keystore
+# Keystore files: ignored so real signing keys can never be committed.
+# (libs/ftc.debug.keystore stays tracked — it predates this rule and is the
+# public upstream FTC debug keystore, not a secret.)
+*.jks
+*.keystore
 
 # External native build folder generated in Android Studio 2.2 and later
 .externalNativeBuild
@@ -79,3 +81,8 @@ lint/generated/
 lint/outputs/
 lint/tmp/
 # lint/reports/
+
+# Agent worktrees, Kotlin session data, local Rust build output — never push
+.claude/
+.kotlin/
+TeamCode/rust/target/
