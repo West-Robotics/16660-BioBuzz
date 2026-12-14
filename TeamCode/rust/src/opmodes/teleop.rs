@@ -1871,6 +1871,26 @@ mod tests {
     }
 
     #[test]
+    fn normal_drive_uses_left_stick_translation_and_right_stick_rotation() {
+        let mut op = started();
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(3_000.0);
+        let mut input = full_input();
+        input.gamepad1.left_stick_y = -0.8;
+        input.gamepad1.left_stick_x = 0.3;
+        input.gamepad1.right_stick_x = -0.2;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(
+            output.drive,
+            DriveCommand {
+                forward: 0.8,
+                strafe: 0.3,
+                turn: -0.2,
+            }
+        );
+    }
+
+    #[test]
     fn raw_drive_mode_uses_sticks_but_tilt_is_the_final_gate() {
         let mut op = started();
         let mut world = TestWorld::default();

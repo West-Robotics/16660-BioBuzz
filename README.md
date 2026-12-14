@@ -614,8 +614,8 @@ If you change anything, it will be in one of these:
 
 ```java
 frontLeft = driveMotor(hardwareMap, FRONT_LEFT, "frontLeft", false);
-backLeft = driveMotor(hardwareMap, BACK_LEFT, "backLeft", false);
-backRight = driveMotor(hardwareMap, BACK_RIGHT, "backRight", true);
+backLeft = driveMotor(hardwareMap, BACK_LEFT, "backLeft", true);
+backRight = driveMotor(hardwareMap, BACK_RIGHT, "backRight", false);
 frontRight = driveMotor(hardwareMap, FRONT_RIGHT, "frontRight", true);
 ```
 
@@ -627,22 +627,23 @@ The last argument is `true` for `REVERSE` and `false` for `FORWARD`.
 ```rust
 pub const FL_REVERSED: bool = false;  // frontleft / frontLeft
 pub const FR_REVERSED: bool = true;   // frontright / frontRight
-pub const BL_REVERSED: bool = false;  // backleft / backLeft
-pub const BR_REVERSED: bool = true;   // backright / backRight
+pub const BL_REVERSED: bool = true;   // backleft / backLeft
+pub const BR_REVERSED: bool = false;  // backright / backRight
 ```
 
-These are the values proven on this robot (they match JJ's `TestTeleOP`).
+This robot uses rear-motor directions opposite JJ's `TestTeleOP`: BL is
+`REVERSE` and BR is `FORWARD`. The manual stick mapping is unchanged: left Y is
+forward/back, left X is strafe, and right X is rotation.
 
-### The rule people get wrong
+### Verify the physical drivetrain
 
-On a **mecanum** the two sides are mirrored, so:
+Many mecanum drivetrains mirror the two sides, but motor mounting and wiring
+can require a different configuration. On this robot the rear pair is swapped
+relative to the front pair. Do not infer direction from motor position alone.
 
-- **FL and BL spin one rotational way.**
-- **FR and BR spin the OTHER way.**
-- Commanding +1 to all four drives the robot **FORWARD**.
-
-"Make all four wheels spin the same way" is a **wiring bug** on a mecanum. Do
-not do it.
+After any direction change, lift the drive wheels off the ground and run
+**Wheel Direction Test**. D-pad UP must drive straight forward; then verify
+left-stick strafe and right-stick rotation separately.
 
 ### How to fix a wrong wheel
 
@@ -1863,7 +1864,7 @@ Most robot tests are pure Rust and run on the development computer without a
 Control Hub. Java adapter JVM tests live under `TeamCode/src/test/`.
 
 The tests in `driveconfig.rs` are the ones to read first for drivetrain work:
-they assert the mixing matrix and polarity match the proven JJ scheme. The
+they assert the JJ mixing matrix and this robot's configured polarity. The
 TeleOp tests in `runtime.rs` also check conversion into the Java adapter's
 FL/BL/BR/FR motor order.
 

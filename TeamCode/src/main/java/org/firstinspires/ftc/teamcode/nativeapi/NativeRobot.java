@@ -80,8 +80,8 @@ public final class NativeRobot {
         }
 
         frontLeft = driveMotor(hardwareMap, FRONT_LEFT, "frontLeft", false);
-        backLeft = driveMotor(hardwareMap, BACK_LEFT, "backLeft", false);
-        backRight = driveMotor(hardwareMap, BACK_RIGHT, "backRight", true);
+        backLeft = driveMotor(hardwareMap, BACK_LEFT, "backLeft", true);
+        backRight = driveMotor(hardwareMap, BACK_RIGHT, "backRight", false);
         frontRight = driveMotor(hardwareMap, FRONT_RIGHT, "frontRight", true);
         flywheelLeft = motor(hardwareMap, FLYWHEEL_LEFT, false, DcMotor.ZeroPowerBehavior.FLOAT);
         flywheelRight = motor(hardwareMap, FLYWHEEL_RIGHT, true, DcMotor.ZeroPowerBehavior.FLOAT);

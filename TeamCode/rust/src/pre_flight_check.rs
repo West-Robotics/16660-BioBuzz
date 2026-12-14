@@ -29,8 +29,8 @@ pub const FRONT_CAMERA_NAME: &str = "Webcam Ground";
 /// Polarity flag constants (from DriveConfig).
 pub const FL_REVERSED: bool = false;
 pub const FR_REVERSED: bool = true;
-pub const BL_REVERSED: bool = false;
-pub const BR_REVERSED: bool = true;
+pub const BL_REVERSED: bool = true;
+pub const BR_REVERSED: bool = false;
 
 /// Pre-flight check constants.
 pub const FLYWHEEL_TEST_RPM: f64 = 600.0;
@@ -479,7 +479,7 @@ impl PreflightCheck {
         self.results.push(CheckResult::pass(
             "Drive polarity",
             format!(
-                "{}  (mirror check: FL/BL same, FR/BR same)",
+                "{}  (verify against the physical drivetrain)",
                 polarities
                     .iter()
                     .map(|(k, v)| (*k).to_string() + "=" + *v)

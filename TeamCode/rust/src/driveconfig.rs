@@ -4,8 +4,8 @@ use crate::globals;
 
 pub const FL_REVERSED: bool = false;
 pub const FR_REVERSED: bool = true;
-pub const BL_REVERSED: bool = false;
-pub const BR_REVERSED: bool = true;
+pub const BL_REVERSED: bool = true;
+pub const BR_REVERSED: bool = false;
 
 /// Mixes forward, right-strafe, and clockwise-turn intent into FL, FR, BL, BR.
 ///
@@ -98,11 +98,11 @@ mod tests {
     }
 
     #[test]
-    fn polarity_flags_match_the_proven_motor_directions() {
+    fn polarity_flags_match_the_configured_motor_directions() {
         assert!(!FL_REVERSED);
-        assert!(!BL_REVERSED);
+        assert!(BL_REVERSED);
         assert!(FR_REVERSED);
-        assert!(BR_REVERSED);
+        assert!(!BR_REVERSED);
     }
 
     #[test]
@@ -157,7 +157,7 @@ mod tests {
             summary[1],
             ("frontright", "frontright (REVERSE)".to_owned())
         );
-        assert_eq!(summary[2], ("backleft", "backleft (FORWARD)".to_owned()));
-        assert_eq!(summary[3], ("backright", "backright (REVERSE)".to_owned()));
+        assert_eq!(summary[2], ("backleft", "backleft (REVERSE)".to_owned()));
+        assert_eq!(summary[3], ("backright", "backright (FORWARD)".to_owned()));
     }
 }
