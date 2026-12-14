@@ -657,12 +657,12 @@ impl BioBuzzTeleOp {
             output.reset_flywheel_stall = true;
         }
         self.last_stall_reset = pad.back;
-        if pad.right_bumper && !self.last_intake_toggle {
+        if pad.a && !self.last_intake_toggle {
             self.intake_toggled = !self.intake_toggled;
         }
-        self.last_intake_toggle = pad.right_bumper;
-        let loader_fire = pad.x && !self.last_loader_fire;
-        self.last_loader_fire = pad.x;
+        self.last_intake_toggle = pad.a;
+        let loader_fire = pad.right_bumper && !self.last_loader_fire;
+        self.last_loader_fire = pad.right_bumper;
         if pad.start && !self.last_imu_reset {
             output.reset_imu_yaw = true;
         }
@@ -730,6 +730,8 @@ impl BioBuzzTeleOp {
         let ready_to_fire = shooting_rpm > 0.0 && input.flywheel.at_speed(shooting_rpm);
         output.intake = if !input.hardware.intake_motor {
             IntakeCommand::Hold
+        } else if pad.x {
+            IntakeCommand::Spin(-1.0)
         } else if self.intake_toggled {
             IntakeCommand::Spin(1.0)
         } else {
@@ -1212,8 +1214,8 @@ impl BioBuzzTeleOp {
 impl BioBuzzTeleOp {
     fn init_telemetry(&self, input: &TeleOpInput) -> Vec<Telemetry> {
         let mut lines = vec![
-            Telemetry::line("BioBuzz TeleOp: LB=capture  R1=intake toggle  RT=0-3000 RPM"),
-            Telemetry::line("X=loader stroke  START=reset IMU yaw"),
+            Telemetry::line("BioBuzz TeleOp: LB=capture  R1=loader cycle  RT=0-3000 RPM"),
+            Telemetry::line("A=intake toggle  X=reverse intake (hold)  START=reset IMU yaw"),
             Telemetry::line("D-pad UP: toggle full camera preview (off = maximum FPS)"),
             Telemetry::text(
                 "Cameras",
@@ -1294,7 +1296,7 @@ impl BioBuzzTeleOp {
             ));
         }
         lines.push(Telemetry::line(
-            "Controls: R1 intake toggle | RT flywheel 0-3000 RPM | X loader | START IMU reset",
+            "Controls: R1 loader | A intake | X reverse hold | RT RPM 0-3000 | START reset IMU",
         ));
         lines.push(Telemetry::text(
             "LOADER",
@@ -1658,7 +1660,7 @@ mod tests {
         let mut shot = TestShot(3_000.0);
         let mut input = full_input();
         input.gamepad1.right_trigger = 1.0;
-        input.gamepad1.x = true;
+        input.gamepad1.right_bumper = true;
         input.flywheel.left_rpm = 3_000.0;
         input.flywheel.right_rpm = 3_000.0;
         let output = op.update(&input, &mut world, &mut shot);
@@ -1683,7 +1685,7 @@ mod tests {
         input.now_nanos += 20_000_000;
         input.loader.phase = LoaderPhase::Home;
         input.gamepad1.right_trigger = 0.0;
-        input.gamepad1.x = false;
+        input.gamepad1.right_bumper = false;
         let output = op.update(&input, &mut world, &mut shot);
         assert!(output.idle_shot_detector);
         assert_eq!(op.load_state(), LoadState::Idle);
@@ -1743,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn right_bumper_toggles_intake_only_on_rising_edges() {
+    fn cross_toggles_intake_and_square_reverse_is_momentary() {
         let mut op = started();
         let mut world = TestWorld::default();
         let mut shot = TestShot(3_000.0);
@@ -1757,25 +1759,30 @@ mod tests {
         input.gamepad1.b = false;
         input.gamepad1.a = true;
         let output = op.update(&input, &mut world, &mut shot);
-        assert_eq!(output.intake, IntakeCommand::Stop);
+        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
+
+        input.now_nanos += 20_000_000;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.x = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(-1.0));
+        assert_eq!(output.loader, LoaderCommand::Hold);
 
         input.now_nanos += 20_000_000;
         input.gamepad1.a = false;
-        input.gamepad1.right_bumper = true;
+        let output = op.update(&input, &mut world, &mut shot);
+        assert_eq!(output.intake, IntakeCommand::Spin(-1.0));
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.x = false;
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.intake, IntakeCommand::Spin(1.0));
 
         input.now_nanos += 20_000_000;
-        let output = op.update(&input, &mut world, &mut shot);
-        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
-
-        input.now_nanos += 20_000_000;
-        input.gamepad1.right_bumper = false;
-        let output = op.update(&input, &mut world, &mut shot);
-        assert_eq!(output.intake, IntakeCommand::Spin(1.0));
-
-        input.now_nanos += 20_000_000;
-        input.gamepad1.right_bumper = true;
+        input.gamepad1.a = true;
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.intake, IntakeCommand::Stop);
 
@@ -1786,13 +1793,13 @@ mod tests {
     }
 
     #[test]
-    fn x_fires_below_flywheel_speed_and_held_x_does_not_retrigger() {
+    fn right_bumper_fires_below_flywheel_speed_and_held_bumper_does_not_retrigger() {
         let mut op = started();
         let mut world = TestWorld::default();
         let mut shot = TestShot(3_000.0);
         let mut input = full_input();
         input.gamepad1.right_trigger = 1.0;
-        input.gamepad1.x = true;
+        input.gamepad1.right_bumper = true;
         assert!(!input.flywheel.at_speed(3_000.0));
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.loader, LoaderCommand::Stroke);
@@ -1834,10 +1841,10 @@ mod tests {
         assert_eq!(op.load_state(), LoadState::Idle);
 
         input.now_nanos += 20_000_000;
-        input.gamepad1.x = false;
+        input.gamepad1.right_bumper = false;
         op.update(&input, &mut world, &mut shot);
         input.now_nanos += 20_000_000;
-        input.gamepad1.x = true;
+        input.gamepad1.right_bumper = true;
         let output = op.update(&input, &mut world, &mut shot);
         assert_eq!(output.loader, LoaderCommand::Stroke);
     }

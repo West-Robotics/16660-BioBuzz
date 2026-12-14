@@ -193,12 +193,11 @@ Everything else is a test or diagnostic.
 |--------|-----------|---------|
 | Left stick | Drive | Push forward to drive forward, right to strafe right |
 | Right stick X | Turn | Right to turn right |
-| **A** | Intake in | Pick up a ball |
-| **B** | Intake out | Eject a ball |
-| **X** | Fire one ball | Only with the loader |
-| **RT** | Spin up + fire | Hold to spin the flywheel to the right speed |
-| **LB** | Ball assist | Strafes toward the nearest ball |
-| **RB** | Aim assist | Turns toward the hive and auto-feeds |
+| **A / Cross** | Intake toggle | Start/stop picking up balls |
+| **X / Square** (hold) | Reverse intake | Eject a ball; release to restore the intake toggle |
+| **RB / R1** | Loader cycle | Fire one ball with the existing stroke/retract cycle |
+| **RT / R2** | Flywheel speed | Analog 0–3000 RPM; release to stop |
+| **LB / L1** (hold) | Ball capture assist | Adds forward/strafe guidance toward the nearest ball |
 | **Y** | Drive scheme | Switches between normal and raw-stick driving |
 | **D-pad ↑** | Camera preview | Resume/pause full preview; pause for maximum FPS |
 | **D-pad ←/→** | (during INIT) | Red / Blue alliance |
@@ -1426,12 +1425,11 @@ behaviour of the robot from your laptop:
 | **Y** | Toggle drive scheme (normal ↔ raw-stick) |
 | **Left stick button** | Toggle field-centric driving |
 | **Right stick button** | Toggle pose hold |
-| **A** | Intake in |
-| **B** | Intake out |
-| **X** | Fire one ball (uses the loader) |
-| **RT** (hold) | Spin the flywheel to the right speed and fire |
-| **LB** (hold) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
-| **RB** (hold) | Shoot align assist — turn toward the hive and auto-feed |
+| **A / Cross** | Toggle forward intake |
+| **X / Square** (hold) | Reverse intake; release to restore the forward-intake toggle |
+| **RB / R1** | Run one loader stroke/retract cycle (rising edge; does not require flywheel AT SPEED) |
+| **RT / R2** (hold) | Analog flywheel speed, 0–3000 RPM; release to stop |
+| **LB / L1** (hold) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
 | **D-pad ↑** | Resume/pause full camera preview; pause for maximum FPS |
 | **D-pad ←/→** (during INIT) | Select RED / BLUE alliance |
 
@@ -1446,7 +1444,7 @@ behaviour of the robot from your laptop:
 ## 11.3 The Y-button drive scheme
 
 The **raw-stick** mode uses exactly the mixing and polarity from
-`driveconfig.kt` — the same proven scheme the pushbot robot uses. Both modes
+`TeamCode/rust/src/driveconfig.rs` — the same proven scheme the pushbot robot uses. Both modes
 read the same table, so they can never disagree about which way the robot
 faces.
 
@@ -1457,8 +1455,13 @@ you.
 
 | Assist | Behaviour | Needs |
 |--------|-----------|-------|
-| **LB** ball capture | Strafes toward the nearest ball and stops at a standoff | FRONT camera |
-| **RB** shoot align | Turns toward the hive, holds the shooting window, auto-feeds when the wheels are up to speed | UP camera, shooter, loader |
+| **LB / L1** ball capture | Adds forward/strafe guidance toward the nearest ball and approaches an 18 cm standoff; the driver retains turn control | FRONT camera; pose enables predicted world tracks |
+
+There is **no persistent hive target lock, automatic shoot-align or automatic
+TeleOp firing**. The UP camera's `HIVE ZONE`, distance and bearing telemetry are
+information for the driver. RT/R2 controls flywheel RPM and RB/R1 runs the
+loader independently. SelfPlay and autonomous have separate distance-based RPM
+and automatic shooting logic.
 
 With no cameras the assists are simply absent — the robot still drives.
 
