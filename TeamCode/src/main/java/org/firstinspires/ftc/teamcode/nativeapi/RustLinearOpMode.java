@@ -10,6 +10,11 @@ import java.util.Set;
 public class RustLinearOpMode extends LinearOpMode {
     private static final long ERROR_RETRY_SLEEP_MS = 50L;
     private final String opModeDisplayName;
+    private long lastNativeNanos;
+    private long lastApplyNanos;
+    private long lastVisionOutputNanos;
+    private long lastTelemetryNanos;
+    private long lastLoopNanos;
 
     public RustLinearOpMode(String opModeDisplayName) {
         this.opModeDisplayName = Objects.requireNonNull(opModeDisplayName, "opModeDisplayName");
@@ -72,10 +77,20 @@ public class RustLinearOpMode extends LinearOpMode {
         final NativeBatch output;
         final boolean done;
         final long sleepMs;
+        long loopStarted = System.nanoTime();
         try {
             NativeBatch.Builder input = robot.batch(
                     System.nanoTime(), started, active, stop || isStopRequested());
+            long visionStarted = System.nanoTime();
+            input.add("timing.batchNanos", visionStarted - loopStarted);
             vision.addInput(input);
+            long nativeStarted = System.nanoTime();
+            input.add("timing.visionInputNanos", nativeStarted - visionStarted);
+            input.add("timing.nativeNanos", lastNativeNanos);
+            input.add("timing.applyNanos", lastApplyNanos);
+            input.add("timing.visionOutputNanos", lastVisionOutputNanos);
+            input.add("timing.telemetryNanos", lastTelemetryNanos);
+            input.add("timing.loopNanos", lastLoopNanos);
             byte[] encodedOutput = BioBuzzNative.update(handle, input.encode());
             if (encodedOutput == null) {
                 throw new IllegalArgumentException("Native update returned null");
@@ -83,16 +98,25 @@ public class RustLinearOpMode extends LinearOpMode {
             output = NativeBatch.parse(encodedOutput);
             done = output.getBoolean("done", false);
             sleepMs = Math.max(0L, output.getLong("sleepMs", 0L));
+            lastNativeNanos = System.nanoTime() - nativeStarted;
         } catch (RuntimeException error) {
             robot.reportAdapterError("native update", error);
             robot.zeroOutputs();
             showTelemetry(null, robot, vision);
+            lastLoopNanos = System.nanoTime() - loopStarted;
             return new TickResult(false, ERROR_RETRY_SLEEP_MS);
         }
 
+        long applyStarted = System.nanoTime();
         robot.applyOutput(output, stop || isStopRequested());
+        long visionOutputStarted = System.nanoTime();
+        lastApplyNanos = visionOutputStarted - applyStarted;
         vision.applyOutput(output);
+        long telemetryStarted = System.nanoTime();
+        lastVisionOutputNanos = telemetryStarted - visionOutputStarted;
         showTelemetry(output, robot, vision);
+        lastTelemetryNanos = System.nanoTime() - telemetryStarted;
+        lastLoopNanos = System.nanoTime() - loopStarted;
         return new TickResult(done, sleepMs);
     }
 

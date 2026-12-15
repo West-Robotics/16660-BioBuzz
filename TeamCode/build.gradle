@@ -1,3 +1,7 @@
+import groovy.json.JsonBuilder
+
+import java.time.Instant
+
 apply plugin: 'com.android.application'
 apply plugin: 'org.mozilla.rust-android-gradle.rust-android'
 
@@ -13,6 +17,23 @@ apply plugin: 'org.mozilla.rust-android-gradle.rust-android'
 
 // Custom definitions may go here
 
+def bioBuzzVersion = '0.1.0'
+def gitValue = { List<String> arguments, String fallback ->
+    try {
+        def output = providers.exec {
+            commandLine(['git', '-C', rootDir.absolutePath] + arguments)
+        }.standardOutput.asText.get().trim()
+        return output.isEmpty() ? fallback : output
+    } catch (Exception ignored) {
+        return fallback
+    }
+}
+def bioBuzzCommit = gitValue(['rev-parse', 'HEAD'], 'unknown')
+def bioBuzzBranch = gitValue(['branch', '--show-current'], 'unknown')
+def bioBuzzDirty = !gitValue(['status', '--porcelain', '--untracked-files=normal'], '').isEmpty()
+def bioBuzzBuildTime = Instant.now().toString()
+def javaString = { String value -> new JsonBuilder(value).toString() }
+
 // Define android configuration early (before rust.gradle applies)
 android {
     namespace = 'org.firstinspires.ftc.teamcode'
@@ -24,6 +45,40 @@ android {
 
 // Include common definitions from above.
 apply from: '../build.common.gradle'
+
+android {
+    buildFeatures {
+        buildConfig true
+    }
+    defaultConfig {
+        buildConfigField 'String', 'BIOBUZZ_VERSION', javaString(bioBuzzVersion)
+        buildConfigField 'String', 'BIOBUZZ_COMMIT', javaString(bioBuzzCommit)
+        buildConfigField 'String', 'BIOBUZZ_BRANCH', javaString(bioBuzzBranch)
+        buildConfigField 'boolean', 'BIOBUZZ_DIRTY', bioBuzzDirty.toString()
+        buildConfigField 'String', 'BIOBUZZ_BUILD_TIME', javaString(bioBuzzBuildTime)
+    }
+}
+
+def bioBuzzBuildInfoFile = layout.buildDirectory.file('generated/biobuzz/build-info.json')
+tasks.register('writeBioBuzzBuildInfo') {
+    def metadata = [
+            version  : bioBuzzVersion,
+            commit   : bioBuzzCommit,
+            branch   : bioBuzzBranch,
+            dirty    : bioBuzzDirty,
+            buildTime: bioBuzzBuildTime,
+    ]
+    inputs.properties(metadata)
+    outputs.file(bioBuzzBuildInfoFile)
+    doLast {
+        def file = bioBuzzBuildInfoFile.get().asFile
+        file.parentFile.mkdirs()
+        file.text = new JsonBuilder(metadata).toPrettyString() + '\n'
+    }
+}
+tasks.named('preBuild') {
+    dependsOn('writeBioBuzzBuildInfo')
+}
 
 // NDK 27 supports the 16 KB page alignment required by current Android devices.
 android {

@@ -59,6 +59,17 @@ if ($LASTEXITCODE -ne 0) { Die "Build failed (see errors above)." }
 $Apk = Join-Path $ProjectDir "TeamCode\build\outputs\apk\debug\TeamCode-debug.apk"
 if (-not (Test-Path $Apk)) { Die "Build succeeded but the APK is missing." }
 Ok "APK: $Apk"
+$BuildInfo = Join-Path $ProjectDir "TeamCode\build\generated\biobuzz\build-info.json"
+if (Test-Path $BuildInfo) {
+    $Info = Get-Content -Raw $BuildInfo | ConvertFrom-Json
+    $Dirty = if ($Info.dirty) { "-dirty" } else { "" }
+    Write-Host "  BioBuzz build: $($Info.version)+$($Info.commit.Substring(0, [Math]::Min(7, $Info.commit.Length)))$Dirty"
+    Write-Host "  commit: $($Info.commit)"
+    Write-Host "  branch: $($Info.branch)"
+    Write-Host "  built:  $($Info.buildTime)"
+} else {
+    Warn "BioBuzz build metadata is missing: $BuildInfo"
+}
 
 # -------------------------------------------------------- 3. find device
 Say "Looking for the Control Hub..."

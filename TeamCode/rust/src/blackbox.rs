@@ -186,6 +186,7 @@ struct LogLine {
     text: String,
     flush: bool,
     stop: bool,
+    destination: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -479,6 +480,7 @@ impl BlackBox {
                     text: text + "\n",
                     flush,
                     stop: false,
+                    destination: None,
                 };
                 if session.queue.offer(line).is_err() {
                     self.dropped_lines.fetch_add(1, Ordering::Relaxed);
@@ -488,6 +490,57 @@ impl BlackBox {
                 self.dropped_lines.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Queues one standalone diagnostic JSON file and returns its ten-character identifier.
+    pub fn debug_snapshot(&self, fields: &[(&str, JsonValue)]) -> Result<String, String> {
+        let inner = lock(&self.inner);
+        let Some(session) = inner.log_session.as_ref() else {
+            return Err("black-box recorder is not active".to_owned());
+        };
+        if !self.active() || !session.accepting.load(Ordering::Acquire) {
+            return Err("black-box recorder is not accepting snapshots".to_owned());
+        }
+        let directory = inner
+            .session_dir
+            .as_ref()
+            .ok_or_else(|| "black-box session directory is unavailable".to_owned())?;
+        let mut record = vec![
+            ("t".to_owned(), JsonValue::I64(wall_time_millis())),
+            ("tn".to_owned(), JsonValue::I64(monotonic_nanos())),
+        ];
+        for (key, value) in fields {
+            put_field(&mut record, key, value.clone());
+        }
+        let hashed_text = to_json(&JsonValue::Object(record.clone()))
+            .map_err(|_| "diagnostic snapshot contains a non-finite number".to_owned())?;
+        let hash = fnv1a64(hashed_text.as_bytes());
+        let code = short_debug_code(hash);
+        put_field(&mut record, "debugHash", JsonValue::from(code.clone()));
+        put_field(
+            &mut record,
+            "hashAlgorithm",
+            JsonValue::from("FNV-1a-64/base32-50"),
+        );
+        put_field(
+            &mut record,
+            "hash64",
+            JsonValue::from(format!("{hash:016x}")),
+        );
+        let text = to_json(&JsonValue::Object(record))
+            .map_err(|_| "diagnostic snapshot contains a non-finite number".to_owned())?;
+        let destination = directory.join(format!("debug-{code}.json"));
+        let line = LogLine {
+            text: text + "\n",
+            flush: false,
+            stop: false,
+            destination: Some(destination),
+        };
+        session
+            .queue
+            .offer(line)
+            .map_err(|_| "black-box snapshot queue is full".to_owned())?;
+        Ok(code)
     }
 
     pub fn frames_dir_for(&self, camera: &str) -> Option<PathBuf> {
@@ -549,6 +602,7 @@ impl BlackBox {
                         text: String::new(),
                         flush: false,
                         stop: true,
+                        destination: None,
                     },
                     STOP_OFFER_TIMEOUT,
                 )
@@ -633,11 +687,34 @@ fn android_monotonic_nanos() -> Option<i64> {
     Some(i64::try_from(nanos).unwrap_or(i64::MAX))
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn short_debug_code(hash: u64) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut remaining = hash & ((1_u64 << 50) - 1);
+    let mut code = [b'A'; 10];
+    for character in code.iter_mut().rev() {
+        *character = ALPHABET[(remaining & 31) as usize];
+        remaining >>= 5;
+    }
+    String::from_utf8(code.to_vec()).expect("base32 code is ASCII")
+}
+
 fn write_log_loop(mut writer: BufWriter<File>, session: &LogSession, dropped_lines: &AtomicU64) {
     let mut lines_since_flush = 0_u32;
     while let Some(line) = session.queue.take() {
         if line.stop {
             break;
+        }
+        if let Some(destination) = line.destination {
+            if std::fs::write(destination, line.text.as_bytes()).is_err() {
+                dropped_lines.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
         }
         let result = (|| -> std::io::Result<()> {
             writer.write_all(line.text.as_bytes())?;
@@ -1102,6 +1179,44 @@ mod tests {
         assert!(lines[3].contains("\"event\":\"phase\""));
         assert!(lines.iter().all(|line| line.contains("\"t\":")));
         assert!(lines.iter().all(|line| line.contains("\"tn\":")));
+    }
+
+    #[test]
+    fn debug_snapshot_uses_a_ten_character_code_and_flushes_before_stop() {
+        let directory = TestDirectory::new();
+        let black_box = BlackBox::new();
+        assert!(black_box.start(&directory.0, "snapshot"));
+        let session = black_box.session_dir().expect("session directory");
+        let code = black_box
+            .debug_snapshot(&[
+                ("schemaVersion", JsonValue::I64(1)),
+                ("buildCommit", JsonValue::from("0123456789abcdef")),
+            ])
+            .expect("queue debug snapshot");
+        assert_eq!(code.len(), 10);
+        assert!(
+            code.bytes()
+                .all(|byte| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".contains(&byte))
+        );
+        black_box.stop();
+        let report = std::fs::read_to_string(session.join(format!("debug-{code}.json")))
+            .expect("persisted debug report");
+        assert!(report.contains(&format!("\"debugHash\":\"{code}\"")));
+        assert!(report.contains("\"buildCommit\":\"0123456789abcdef\""));
+        assert!(report.contains("\"schemaVersion\":1"));
+    }
+
+    #[test]
+    fn debug_codes_are_deterministic_and_input_sensitive() {
+        assert_eq!(
+            short_debug_code(fnv1a64(b"BioBuzz")),
+            short_debug_code(fnv1a64(b"BioBuzz"))
+        );
+        assert_ne!(
+            short_debug_code(fnv1a64(b"BioBuzz")),
+            short_debug_code(fnv1a64(b"BioBuzz!"))
+        );
+        assert_eq!(short_debug_code(0), "AAAAAAAAAA");
     }
 
     #[test]

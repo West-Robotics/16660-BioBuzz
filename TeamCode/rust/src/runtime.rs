@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::autonomy::{AutonomyModelAdapter, Sighting};
 use crate::batch::{Batch, BatchBuilder};
 use crate::blackbox::{self, FrameGrabProcessor, JpegFrameEncoder, JsonValue};
+use crate::debug_snapshot::{self, LoopTiming};
 use crate::driveconfig;
 use crate::engine::Engine;
 use crate::globals::{self, NnMode};
@@ -139,6 +140,9 @@ struct Runtime {
     front_frame_grabber: FrameGrabProcessor,
     up_frame_grabber: FrameGrabProcessor,
     last_battery_volts: f64,
+    last_debug_hash: Option<String>,
+    debug_batch: Option<Batch>,
+    loop_timings: LoopTiming,
 }
 
 impl Runtime {
@@ -177,10 +181,14 @@ impl Runtime {
             ),
             up_frame_grabber: FrameGrabProcessor::new("UP", Box::new(JpegFrameEncoder::new())),
             last_battery_volts: 12.0,
+            last_debug_hash: None,
+            debug_batch: None,
+            loop_timings: LoopTiming::new(),
         }
     }
 
     fn run(&mut self, batch: &Batch) -> Result<Vec<u8>, String> {
+        self.loop_timings.record(batch)?;
         let now = integer(batch, "now", crate::blackbox::monotonic_nanos())?;
         let supplied_blackbox_dir = text(batch, "blackbox.dir", "");
         if !supplied_blackbox_dir.is_empty() {
@@ -258,6 +266,8 @@ impl Runtime {
                     tipping,
                     tilt_deg: tilt_degrees(hardware.imu, batch)?,
                     battery_volts: battery,
+                    build_id: debug_snapshot::build_label(batch),
+                    debug_hash: self.last_debug_hash.clone(),
                     camera_mode: text(batch, "camera.mode", ""),
                     preview_enabled: boolean(batch, "preview.enabled", false)?,
                     cpu: None,
@@ -414,6 +424,10 @@ impl Runtime {
                     ))
                 }
             }
+        };
+        self.debug_batch = match &output {
+            ModeOutput::TeleOp(output) if output.capture_debug_snapshot => Some(batch.clone()),
+            _ => None,
         };
         self.apply(output, localizer_input.as_ref(), battery, now)
     }
@@ -577,6 +591,10 @@ impl Runtime {
         battery: f64,
         now: i64,
     ) -> Result<Vec<u8>, String> {
+        let capture_debug = matches!(
+            &output,
+            ModeOutput::TeleOp(output) if output.capture_debug_snapshot
+        );
         let mut commands = Commands::default();
         match output {
             ModeOutput::TeleOp(output) => {
@@ -898,10 +916,76 @@ impl Runtime {
                 drive.last_commanded_velocity = Some(velocity);
             }
         }
+        if capture_debug {
+            let debug_text = match self.capture_debug_snapshot(&commands) {
+                Ok(code) => {
+                    blackbox::global().event(
+                        "debug_snapshot",
+                        &[("debugHash", JsonValue::from(code.clone()))],
+                    );
+                    code
+                }
+                Err(error) => format!("SAVE FAILED: {error}"),
+            };
+            if let Some(line) = commands
+                .telemetry
+                .iter_mut()
+                .find(|line| line.caption.as_deref() == Some("Debug hash"))
+            {
+                line.text = debug_text;
+            } else {
+                commands
+                    .telemetry
+                    .push(Telemetry::text("Debug hash", debug_text));
+            }
+        }
         if commands.stop_blackbox {
             blackbox::global().stop();
         }
         commands.encode()
+    }
+
+    fn capture_debug_snapshot(&mut self, commands: &Commands) -> Result<String, String> {
+        let batch = self
+            .debug_batch
+            .take()
+            .ok_or_else(|| "debug input batch is unavailable".to_owned())?;
+        let session = blackbox::global().session_dir();
+        let blackbox_info = JsonValue::Object(vec![
+            (
+                "sessionDir".to_owned(),
+                JsonValue::from(
+                    session
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                ),
+            ),
+            (
+                "stateLog".to_owned(),
+                JsonValue::from(
+                    session
+                        .as_ref()
+                        .map(|path| path.join("state.jsonl").to_string_lossy().into_owned()),
+                ),
+            ),
+        ]);
+        let drivetrain = JsonValue::Object(
+            driveconfig::summary()
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), JsonValue::from(value)))
+                .collect(),
+        );
+        let code = blackbox::global().debug_snapshot(&[
+            ("schemaVersion", JsonValue::I64(1)),
+            ("build", debug_snapshot::build_json(&batch)),
+            ("input", batch_json(&batch)),
+            ("output", commands.debug_json()),
+            ("drivetrain", drivetrain),
+            ("blackbox", blackbox_info),
+            ("loopTiming", self.loop_timings.snapshot()),
+        ])?;
+        self.last_debug_hash = Some(code.clone());
+        Ok(code)
     }
 
     fn start_blackbox(&self, requested: bool, label: &str) {
@@ -1069,6 +1153,56 @@ impl Default for Commands {
 }
 
 impl Commands {
+    fn debug_json(&self) -> JsonValue {
+        let [fl, bl, br, fr] = self.motor_power.all();
+        JsonValue::Object(vec![
+            ("motorOrder".to_owned(), JsonValue::from("FL,BL,BR,FR")),
+            (
+                "drive".to_owned(),
+                JsonValue::Object(vec![
+                    ("fl".to_owned(), JsonValue::from(fl)),
+                    ("bl".to_owned(), JsonValue::from(bl)),
+                    ("br".to_owned(), JsonValue::from(br)),
+                    ("fr".to_owned(), JsonValue::from(fr)),
+                ]),
+            ),
+            ("intakePower".to_owned(), JsonValue::from(self.intake_power)),
+            ("flyLeftRpm".to_owned(), JsonValue::from(self.fly_left_rpm)),
+            (
+                "flyRightRpm".to_owned(),
+                JsonValue::from(self.fly_right_rpm),
+            ),
+            (
+                "flyLeftBrake".to_owned(),
+                JsonValue::from(self.fly_left_brake),
+            ),
+            (
+                "flyRightBrake".to_owned(),
+                JsonValue::from(self.fly_right_brake),
+            ),
+            ("loaderPower".to_owned(), JsonValue::from(self.loader_power)),
+            (
+                "resetImuYaw".to_owned(),
+                JsonValue::from(self.reset_imu_yaw),
+            ),
+            ("done".to_owned(), JsonValue::from(self.done)),
+            (
+                "telemetry".to_owned(),
+                JsonValue::Array(
+                    self.telemetry
+                        .iter()
+                        .map(|line| {
+                            JsonValue::from(match line.caption.as_deref() {
+                                Some("") | None => line.text.clone(),
+                                Some(caption) => format!("{caption}: {}", line.text),
+                            })
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
     fn encode(self) -> Result<Vec<u8>, String> {
         let mut output = BatchBuilder::new();
         let [fl, bl, br, fr] = self.motor_power.all();
@@ -1105,11 +1239,29 @@ impl Commands {
     }
 }
 
+fn batch_json(batch: &Batch) -> JsonValue {
+    let mut fields: Vec<(String, JsonValue)> = Vec::new();
+    for (key, value) in batch.records() {
+        if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| name == key) {
+            if let JsonValue::Array(values) = existing {
+                values.push(JsonValue::from(value.clone()));
+            } else {
+                let first = std::mem::replace(existing, JsonValue::Null);
+                *existing = JsonValue::Array(vec![first, JsonValue::from(value.clone())]);
+            }
+        } else {
+            fields.push((key.clone(), JsonValue::from(value.clone())));
+        }
+    }
+    JsonValue::Object(fields)
+}
+
 fn combine_teleop(mut first: TeleOpOutput, second: TeleOpOutput) -> TeleOpOutput {
     first.events.extend(second.events);
     first.logs.extend(second.logs);
     first.telemetry.extend(second.telemetry);
     first.reset_imu_yaw |= second.reset_imu_yaw;
+    first.capture_debug_snapshot |= second.capture_debug_snapshot;
     if second.loader != LoaderCommand::Hold {
         first.loader = second.loader;
     }
@@ -1234,6 +1386,7 @@ fn gamepad(batch: &Batch) -> Result<Gamepad, String> {
         back: boolean(batch, "g1.back", false)?,
         start: boolean(batch, "g1.start", false)?,
         dpad_up: boolean(batch, "g1.dpadUp", false)?,
+        dpad_down: boolean(batch, "g1.dpadDown", false)?,
         dpad_left: boolean(batch, "g1.dpadLeft", false)?,
         dpad_right: boolean(batch, "g1.dpadRight", false)?,
         left_bumper: boolean(batch, "g1.leftBumper", false)?,
@@ -2294,6 +2447,66 @@ mod tests {
         assert!(log.contains("\"event\":\"session_start\""));
         assert!(log.contains("\"poseXcm\":12.5"));
         assert!(log.contains("\"batteryVolts\":12.4"));
+        assert!(!blackbox::global().active());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn teleop_debug_capture_persists_build_inputs_outputs_and_timing() {
+        let _blackbox_guard = BLACKBOX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "biobuzz-runtime-debug-snapshot-{}-{}",
+            std::process::id(),
+            crate::blackbox::monotonic_nanos()
+        ));
+        let mut runtime = Runtime::new(Mode::TeleOp(BioBuzzTeleOp::new()));
+        let mut initialize = input();
+        initialize.add("blackbox.dir", &base.to_string_lossy());
+        initialize.add_i64("timing.loopNanos", 10_000_000);
+        runtime.update(&initialize.finish()).unwrap();
+
+        let mut capture = input();
+        capture.add_bool("started", true);
+        capture.add_i64("now", 1_020_000_000);
+        capture.add_bool("g1.dpadDown", true);
+        capture.add("build.version", "0.1.0");
+        capture.add("build.commit", "0123456789abcdef");
+        capture.add("build.branch", "debug-test");
+        capture.add_bool("build.dirty", true);
+        capture.add("build.time", "2026-12-15T00:00:00Z");
+        capture.add("device.drive.fl", "frontleft | port 0");
+        capture.add("adapterError", "first error");
+        capture.add("adapterError", "second error");
+        capture.add_i64("timing.loopNanos", 20_000_000);
+        let output = Batch::parse(&runtime.update(&capture.finish()).unwrap()).unwrap();
+        let code = output
+            .get_all("telemetry")
+            .into_iter()
+            .find_map(|line| line.strip_prefix("Debug hash\u{1f}"))
+            .expect("debug hash telemetry")
+            .to_owned();
+        assert_eq!(code.len(), 10, "{code}");
+        assert!(!code.starts_with("SAVE FAILED"), "{code}");
+        let session = blackbox::global().session_dir().expect("active session");
+
+        let mut stop = input();
+        stop.add_bool("started", true);
+        stop.add_bool("stop", true);
+        stop.add_i64("now", 1_040_000_000);
+        runtime.update(&stop.finish()).unwrap();
+        let report = std::fs::read_to_string(session.join(format!("debug-{code}.json")))
+            .expect("debug report");
+        assert!(report.contains("\"commit\":\"0123456789abcdef\""));
+        assert!(report.contains("\"label\":\"0.1.0+0123456-dirty\""));
+        assert!(report.contains("frontleft | port 0"));
+        assert!(report.contains("\"adapterError\":[\"first error\",\"second error\"]"));
+        assert!(report.contains("\"motorOrder\":\"FL,BL,BR,FR\""));
+        assert!(report.contains("\"p95Ms\""));
+        assert!(report.contains("\"stateLog\""));
+        let history = std::fs::read_to_string(session.join("state.jsonl")).unwrap();
+        assert!(history.contains(&format!("\"debugHash\":\"{code}\"")));
         assert!(!blackbox::global().active());
         let _ = std::fs::remove_dir_all(base);
     }

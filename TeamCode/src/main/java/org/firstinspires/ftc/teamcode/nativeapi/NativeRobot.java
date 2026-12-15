@@ -8,6 +8,7 @@ import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.Gamepad;
+import com.qualcomm.robotcore.hardware.HardwareDevice;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 import com.qualcomm.robotcore.hardware.IMU;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
@@ -22,6 +23,7 @@ import java.util.List;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.CurrentUnit;
 import org.firstinspires.ftc.robotcore.external.navigation.YawPitchRollAngles;
+import org.firstinspires.ftc.teamcode.BuildConfig;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -72,6 +74,7 @@ public final class NativeRobot {
     private final boolean manualTeleOp;
     private ShotModel pendingShotModel;
     private boolean loaderWriteFault;
+    private boolean lastDebugCaptureButton;
 
     public NativeRobot(HardwareMap hardwareMap, Gamepad gamepad, String opModeDisplayName) {
         this.gamepad = gamepad;
@@ -118,8 +121,16 @@ public final class NativeRobot {
                 .add("now", nowNanos)
                 .add("started", started)
                 .add("active", active)
-                .add("stop", stop);
+                .add("stop", stop)
+                .add("build.version", BuildConfig.BIOBUZZ_VERSION)
+                .add("build.commit", BuildConfig.BIOBUZZ_COMMIT)
+                .add("build.branch", BuildConfig.BIOBUZZ_BRANCH)
+                .add("build.dirty", BuildConfig.BIOBUZZ_DIRTY)
+                .add("build.time", BuildConfig.BIOBUZZ_BUILD_TIME);
         boolean deadWheelsPresent = allPresent(deadWheelPar0, deadWheelPar1, deadWheelPerp);
+        boolean debugCaptureButton = manualTeleOp && gamepad.dpad_down;
+        boolean debugCapture = debugCaptureButton && !lastDebugCaptureButton;
+        lastDebugCaptureButton = debugCaptureButton;
 
         addShotModel(input);
         addGamepad(input);
@@ -138,12 +149,15 @@ public final class NativeRobot {
         input.add("hw.deadWheel.par1", deadWheelPar1 != null);
         input.add("hw.deadWheel.perp", deadWheelPerp != null);
 
-        // Dead wheels make the four motor encoders redundant for manual TeleOp localization.
-        if (!manualTeleOp || !deadWheelsPresent) {
+        // A requested snapshot restores one full sample without slowing normal TeleOp loops.
+        if (!manualTeleOp || !deadWheelsPresent || debugCapture) {
             addDriveEncoder(input, "fl", frontLeft);
             addDriveEncoder(input, "bl", backLeft);
             addDriveEncoder(input, "br", backRight);
             addDriveEncoder(input, "fr", frontRight);
+        }
+        if (debugCapture) {
+            addDebugConfiguration(input);
         }
         addDeadWheel(input, "par0", deadWheelPar0);
         addDeadWheel(input, "par1", deadWheelPar1);
@@ -169,6 +183,50 @@ public final class NativeRobot {
         }
         inputErrors.clear();
         return input;
+    }
+
+    private void addDebugConfiguration(NativeBatch.Builder input) {
+        input.add("config.drive.fl", "FORWARD");
+        input.add("config.drive.bl", "REVERSE");
+        input.add("config.drive.br", "FORWARD");
+        input.add("config.drive.fr", "REVERSE");
+        input.add("config.bulkCaching", "AUTO");
+        input.add("config.loader.type", "CRServo");
+        addDevice(input, "drive.fl", frontLeft);
+        addDevice(input, "drive.bl", backLeft);
+        addDevice(input, "drive.br", backRight);
+        addDevice(input, "drive.fr", frontRight);
+        addDevice(input, "flywheel.left", flywheelLeft);
+        addDevice(input, "flywheel.right", flywheelRight);
+        addDevice(input, "intake", intake);
+        addDevice(input, "deadWheel.par0", deadWheelPar0);
+        addDevice(input, "deadWheel.par1", deadWheelPar1);
+        addDevice(input, "deadWheel.perp", deadWheelPerp);
+        addDevice(input, "loader", loader);
+        addDevice(input, "imu", imu);
+        for (int index = 0; index < lynxModules.size(); index++) {
+            addDevice(input, "hub." + index, lynxModules.get(index));
+        }
+    }
+
+    private void addDevice(NativeBatch.Builder input, String key, HardwareDevice device) {
+        if (device == null) {
+            input.add("device." + key, "MISSING");
+            return;
+        }
+        try {
+            input.add(
+                    "device." + key,
+                    device.getDeviceName()
+                            + " | "
+                            + device.getManufacturer()
+                            + " | v"
+                            + device.getVersion()
+                            + " | "
+                            + device.getConnectionInfo());
+        } catch (RuntimeException error) {
+            reportAdapterError("device." + key, error);
+        }
     }
 
     /** Applies native commands. Stopped or malformed output always zeroes every actuator. */

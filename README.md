@@ -299,8 +299,24 @@ Reconnect the hub after installing the rules.
 
 ## 2.5 Verifying or repeating a build
 
+On macOS/Linux, run every host-side check with one command:
+
+```bash
+bash scripts/check_all.sh
+```
+
+This checks Rust formatting and shell syntax, runs all Rust and JVM tests,
+builds both Android Rust targets and the APK, and checks the source diff. The
+underlying build/test command, also usable on Windows, is:
+
 ```bash
 ./gradlew :TeamCode:assembleDebug :TeamCode:testDebugUnitTest :TeamCode:cargoTest
+```
+
+To run all checks and deploy only after they pass:
+
+```bash
+bash scripts/check_all.sh --deploy
 ```
 
 The setup is complete only when Gradle prints `BUILD SUCCESSFUL` and
@@ -657,6 +673,59 @@ The Java adapter configures motor mode and direction once. Like Macaroni's
 `motorSetup`, it writes power only when the requested output differs from the
 last written value by more than `0.0005`; flywheel mode and zero-power behavior
 are also changed only when necessary.
+
+### Build identity and debug snapshots
+
+**BioBuzz TeleOp** displays two diagnostic lines during INIT and operation:
+
+- **Build**: BioBuzz semantic version, short Git commit, and `-dirty` when the
+  APK was built with uncommitted source changes.
+- **Debug hash**: the ten-character identifier of the most recently captured
+  report, or a capture prompt before the first report.
+
+The deployment scripts print the same build identity plus the full commit,
+branch, and UTC build time. The BioBuzz identity is separate from the FTC SDK
+application version; it does not replace the SDK `versionName` or `versionCode`.
+Always record the displayed build when comparing robot behavior. A dirty build
+cannot be tied to one commit without the corresponding uncommitted diff.
+
+Press **D-pad DOWN** once during BioBuzz TeleOp INIT or operation to capture a
+report. Only the rising edge captures; holding the button does not continuously
+write files. The new **Debug hash** remains visible until another capture or an
+app restart. Capture includes:
+
+- Exact build metadata and the configured drivetrain directions.
+- Raw controller, hardware-presence, sensor, localization, vision, and adapter
+  error records from that tick.
+- Configured device names, manufacturers, connection/port information, and a
+  one-time full drive-encoder sample. Normal TeleOp still skips redundant drive
+  encoder reads when all three dead wheels are present.
+- Actual drive/intake/flywheel/loader outputs.
+- Recent Java/native/apply/vision/telemetry/overall loop timing: last, average,
+  p95, and maximum over a bounded 256-loop window.
+- The associated asynchronous black-box session and `state.jsonl` history.
+
+Reports are written by the existing background black-box writer as:
+
+```text
+/sdcard/Android/data/com.qualcomm.ftcrobotcontroller/files/blackbox/
+    <session>/debug-<10-character-code>.json
+```
+
+With the Control Hub connected, retrieve the report and state history using:
+
+```bash
+bash scripts/fetch_debug_snapshot.sh ABCDEFGHIJ
+```
+
+Replace `ABCDEFGHIJ` with the displayed code. Files are saved under
+`debug-snapshots/<code>/`, which is Git-ignored. The script also works with a
+custom output directory as its second argument.
+
+**The ten-character code identifies the report; it does not contain or compress
+all diagnostic data.** The report must still be retrieved from the same Control
+Hub. Camera frames are not pulled by default, and video plus a description of
+observed wheel motion remain separate evidence.
 
 ### How to fix a wrong wheel
 
@@ -1866,6 +1935,14 @@ native updates, telemetry and final motor shutdown; do not duplicate that loop.
    preserve missing-hardware degradation rather than constructing blindly.
 
 ## 13.5 Writing tests
+
+Run the complete host-side suite and APK build on macOS/Linux:
+
+```bash
+bash scripts/check_all.sh
+```
+
+Or run individual test groups:
 
 ```bash
 ./gradlew :TeamCode:cargoTest

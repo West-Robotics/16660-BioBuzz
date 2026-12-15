@@ -73,6 +73,23 @@ say "Building the APK..."
 APK="TeamCode/build/outputs/apk/debug/TeamCode-debug.apk"
 [ -f "$APK" ] || die "Build reported success but $APK is missing."
 ok "APK: $APK"
+BUILD_INFO="TeamCode/build/generated/biobuzz/build-info.json"
+if [ -f "$BUILD_INFO" ]; then
+    python3 - "$BUILD_INFO" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    info = json.load(source)
+dirty = "-dirty" if info["dirty"] else ""
+print(f"  BioBuzz build: {info['version']}+{info['commit'][:7]}{dirty}")
+print(f"  commit: {info['commit']}")
+print(f"  branch: {info['branch']}")
+print(f"  built:  {info['buildTime']}")
+PY
+else
+    warn "BioBuzz build metadata is missing: $BUILD_INFO"
+fi
 
 # -------------------------------------------------------- 3. find device
 say "Looking for the Control Hub..."

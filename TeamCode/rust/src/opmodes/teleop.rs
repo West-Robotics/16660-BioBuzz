@@ -36,6 +36,7 @@ pub struct Gamepad {
     pub back: bool,
     pub start: bool,
     pub dpad_up: bool,
+    pub dpad_down: bool,
     pub dpad_left: bool,
     pub dpad_right: bool,
     pub left_bumper: bool,
@@ -221,6 +222,8 @@ pub struct TeleOpInput {
     pub tipping: bool,
     pub tilt_deg: f64,
     pub battery_volts: f64,
+    pub build_id: String,
+    pub debug_hash: Option<String>,
     pub camera_mode: String,
     pub preview_enabled: bool,
     pub cpu: Option<CpuSnapshot>,
@@ -256,6 +259,8 @@ impl Default for TeleOpInput {
             tipping: false,
             tilt_deg: 0.0,
             battery_volts: 0.0,
+            build_id: "unknown".to_owned(),
+            debug_hash: None,
             camera_mode: String::new(),
             preview_enabled: false,
             cpu: None,
@@ -365,6 +370,7 @@ pub struct TeleOpOutput {
     pub flush_drivetrain: bool,
     pub start_blackbox: bool,
     pub stop_blackbox: bool,
+    pub capture_debug_snapshot: bool,
     pub log_hardware_probe: bool,
     pub ensure_shot_predictor_loaded: bool,
     pub events: Vec<BlackBoxRecord>,
@@ -400,6 +406,7 @@ impl Default for TeleOpOutput {
             flush_drivetrain: false,
             start_blackbox: false,
             stop_blackbox: false,
+            capture_debug_snapshot: false,
             log_hardware_probe: false,
             ensure_shot_predictor_loaded: false,
             events: Vec::new(),
@@ -501,6 +508,7 @@ pub struct BioBuzzTeleOp {
     last_raw_drive_toggle: bool,
     last_stall_reset: bool,
     last_preview_toggle: bool,
+    last_debug_capture: bool,
     last_intake_toggle: bool,
     last_loader_fire: bool,
     last_imu_reset: bool,
@@ -539,6 +547,7 @@ impl BioBuzzTeleOp {
             last_raw_drive_toggle: false,
             last_stall_reset: false,
             last_preview_toggle: false,
+            last_debug_capture: false,
             last_intake_toggle: false,
             last_loader_fire: false,
             last_imu_reset: false,
@@ -597,6 +606,12 @@ impl BioBuzzTeleOp {
         }
     }
 
+    fn debug_capture_edge(&mut self, pad: Gamepad) -> bool {
+        let capture = pad.dpad_down && !self.last_debug_capture;
+        self.last_debug_capture = pad.dpad_down;
+        capture
+    }
+
     /// Runs one INIT-loop iteration, including alliance selection and preview edge.
     pub fn init_step(&mut self, input: &TeleOpInput) -> TeleOpOutput {
         if input.stop_requested {
@@ -611,6 +626,7 @@ impl BioBuzzTeleOp {
             output.set_preview_enabled = Some(!input.preview_enabled);
         }
         self.last_preview_toggle = input.gamepad1.dpad_up;
+        output.capture_debug_snapshot = self.debug_capture_edge(input.gamepad1);
         output.telemetry = self.init_telemetry(input);
         output
     }
@@ -683,6 +699,7 @@ impl BioBuzzTeleOp {
             output.set_preview_enabled = Some(!input.preview_enabled);
         }
         self.last_preview_toggle = pad.dpad_up;
+        output.capture_debug_snapshot = self.debug_capture_edge(pad);
         self.select_alliance(pad);
 
         let raw = DriveCommand {
@@ -1214,6 +1231,14 @@ impl BioBuzzTeleOp {
 impl BioBuzzTeleOp {
     fn init_telemetry(&self, input: &TeleOpInput) -> Vec<Telemetry> {
         let mut lines = vec![
+            Telemetry::text("Build", input.build_id.clone()),
+            Telemetry::text(
+                "Debug hash",
+                input
+                    .debug_hash
+                    .clone()
+                    .unwrap_or_else(|| "D-pad DOWN to capture".to_owned()),
+            ),
             Telemetry::line("BioBuzz TeleOp: LB=capture  R1=loader cycle  RT=0-3000 RPM"),
             Telemetry::line("A=intake toggle  X=reverse intake (hold)  START=reset IMU yaw"),
             Telemetry::line("D-pad UP: toggle full camera preview (off = maximum FPS)"),
@@ -1245,7 +1270,16 @@ impl BioBuzzTeleOp {
         anchor_paused: bool,
         pose_hold_paused: bool,
     ) -> Vec<Telemetry> {
-        let mut lines = Vec::new();
+        let mut lines = vec![
+            Telemetry::text("Build", input.build_id.clone()),
+            Telemetry::text(
+                "Debug hash",
+                input
+                    .debug_hash
+                    .clone()
+                    .unwrap_or_else(|| "D-pad DOWN to capture".to_owned()),
+            ),
+        ];
         if !input.hardware.vision() {
             lines.extend(manual_only_telemetry(input, false));
         }
@@ -1418,6 +1452,7 @@ impl BioBuzzTeleOp {
                 ("b", LogValue::Bool(input.gamepad1.b)),
                 ("rb", LogValue::Bool(input.gamepad1.right_bumper)),
                 ("lb", LogValue::Bool(input.gamepad1.left_bumper)),
+                ("dpadDown", LogValue::Bool(input.gamepad1.dpad_down)),
                 ("trigger", LogValue::Float(input.gamepad1.right_trigger)),
                 (
                     "hiveCm",
@@ -1651,6 +1686,54 @@ mod tests {
         input.gamepad1.dpad_up = true;
         input.preview_enabled = true;
         assert_eq!(op.init_step(&input).set_preview_enabled, Some(false));
+    }
+
+    #[test]
+    fn debug_capture_is_rising_edge_triggered_in_init_and_run() {
+        let mut op = BioBuzzTeleOp::new();
+        let mut input = full_input();
+        input.gamepad1.dpad_down = true;
+        assert!(op.init_step(&input).capture_debug_snapshot);
+        assert!(!op.init_step(&input).capture_debug_snapshot);
+        input.gamepad1.dpad_down = false;
+        op.init_step(&input);
+        input.gamepad1.dpad_down = true;
+        let start = combine_for_test(op.init_step(&input), op.start(input.now_nanos));
+        assert!(start.capture_debug_snapshot);
+        let mut world = TestWorld::default();
+        let mut shot = TestShot(3_000.0);
+        assert!(
+            !op.update(&input, &mut world, &mut shot)
+                .capture_debug_snapshot
+        );
+        input.gamepad1.dpad_down = false;
+        op.update(&input, &mut world, &mut shot);
+        input.gamepad1.dpad_down = true;
+        assert!(
+            op.update(&input, &mut world, &mut shot)
+                .capture_debug_snapshot
+        );
+    }
+
+    fn combine_for_test(mut first: TeleOpOutput, second: TeleOpOutput) -> TeleOpOutput {
+        first.capture_debug_snapshot |= second.capture_debug_snapshot;
+        first.events.extend(second.events);
+        first
+    }
+
+    #[test]
+    fn telemetry_exposes_build_and_retained_debug_hash() {
+        let mut op = BioBuzzTeleOp::new();
+        let mut input = full_input();
+        input.build_id = "0.1.0+0123456-dirty".to_owned();
+        input.debug_hash = Some("ABCDEFGHIJ".to_owned());
+        let telemetry = op.init_step(&input).telemetry;
+        assert!(telemetry.iter().any(|line| {
+            line.caption.as_deref() == Some("Build") && line.text == input.build_id
+        }));
+        assert!(telemetry.iter().any(|line| {
+            line.caption.as_deref() == Some("Debug hash") && line.text == "ABCDEFGHIJ"
+        }));
     }
 
     #[test]

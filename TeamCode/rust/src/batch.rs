@@ -46,6 +46,11 @@ impl Batch {
         Ok(Self { records })
     }
 
+    /// Returns every decoded record in its original wire order.
+    pub fn records(&self) -> &[(String, String)] {
+        &self.records
+    }
+
     /// Returns the first value for `key`, or `None` when the key is absent.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.records

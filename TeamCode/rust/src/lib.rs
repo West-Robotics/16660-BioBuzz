@@ -10,6 +10,7 @@ pub mod blackbox;
 pub mod control_frame;
 pub mod cpu_profiler;
 pub mod debug;
+pub mod debug_snapshot;
 pub mod diagnostic_runtime;
 pub mod driveconfig;
 pub mod drivetrain_spec;
