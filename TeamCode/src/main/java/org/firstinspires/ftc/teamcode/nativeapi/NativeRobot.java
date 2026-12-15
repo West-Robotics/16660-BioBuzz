@@ -16,6 +16,7 @@ import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
@@ -42,6 +43,7 @@ public final class NativeRobot {
 
     private static final double FLYWHEEL_ENCODER_CPR = 28.0;
     private static final double LOADER_STOP_POWER = 0.0;
+    private static final double POWER_WRITE_EPSILON = 0.0005;
 
     private final Gamepad gamepad;
     private final Context appContext;
@@ -63,11 +65,17 @@ public final class NativeRobot {
 
     private final List<String> inputErrors = new ArrayList<>();
     private final List<String> uiErrors = new ArrayList<>();
+    private final IdentityHashMap<DcMotor, Double> lastPowers = new IdentityHashMap<>();
+    private final IdentityHashMap<DcMotor, DcMotor.RunMode> lastRunModes = new IdentityHashMap<>();
+    private final IdentityHashMap<DcMotor, DcMotor.ZeroPowerBehavior> lastZeroPowerBehaviors =
+            new IdentityHashMap<>();
+    private final boolean manualTeleOp;
     private ShotModel pendingShotModel;
     private boolean loaderWriteFault;
 
-    public NativeRobot(HardwareMap hardwareMap, Gamepad gamepad) {
+    public NativeRobot(HardwareMap hardwareMap, Gamepad gamepad, String opModeDisplayName) {
         this.gamepad = gamepad;
+        this.manualTeleOp = "BioBuzz TeleOp".equals(opModeDisplayName);
         this.appContext = hardwareMap.appContext;
         this.lynxModules = new ArrayList<>();
         try {
@@ -111,6 +119,7 @@ public final class NativeRobot {
                 .add("started", started)
                 .add("active", active)
                 .add("stop", stop);
+        boolean deadWheelsPresent = allPresent(deadWheelPar0, deadWheelPar1, deadWheelPerp);
 
         addShotModel(input);
         addGamepad(input);
@@ -124,15 +133,18 @@ public final class NativeRobot {
         input.add("hw.flyRight", flywheelRight != null);
         input.add("hw.intake", intake != null);
         input.add("hw.loader", loaderAvailable());
-        input.add("hw.deadWheels", allPresent(deadWheelPar0, deadWheelPar1, deadWheelPerp));
+        input.add("hw.deadWheels", deadWheelsPresent);
         input.add("hw.deadWheel.par0", deadWheelPar0 != null);
         input.add("hw.deadWheel.par1", deadWheelPar1 != null);
         input.add("hw.deadWheel.perp", deadWheelPerp != null);
 
-        addDriveEncoder(input, "fl", frontLeft);
-        addDriveEncoder(input, "bl", backLeft);
-        addDriveEncoder(input, "br", backRight);
-        addDriveEncoder(input, "fr", frontRight);
+        // Dead wheels make the four motor encoders redundant for manual TeleOp localization.
+        if (!manualTeleOp || !deadWheelsPresent) {
+            addDriveEncoder(input, "fl", frontLeft);
+            addDriveEncoder(input, "bl", backLeft);
+            addDriveEncoder(input, "br", backRight);
+            addDriveEncoder(input, "fr", frontRight);
+        }
         addDeadWheel(input, "par0", deadWheelPar0);
         addDeadWheel(input, "par1", deadWheelPar1);
         addDeadWheel(input, "perp", deadWheelPerp);
@@ -326,7 +338,9 @@ public final class NativeRobot {
             if (motor != null) {
                 motor.setDirection(reversed ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
                 motor.setZeroPowerBehavior(zeroPowerBehavior);
+                lastZeroPowerBehaviors.put(motor, zeroPowerBehavior);
                 motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+                lastRunModes.put(motor, DcMotor.RunMode.RUN_WITHOUT_ENCODER);
             }
             return motor;
         } catch (RuntimeException error) {
@@ -521,11 +535,12 @@ public final class NativeRobot {
 
     private void setDriveZeroPower(
             String key, DcMotorEx motor, DcMotor.ZeroPowerBehavior behavior) {
-        if (motor == null) {
+        if (motor == null || lastZeroPowerBehaviors.get(motor) == behavior) {
             return;
         }
         try {
             motor.setZeroPowerBehavior(behavior);
+            lastZeroPowerBehaviors.put(motor, behavior);
         } catch (RuntimeException error) {
             reportAdapterError(key + " zero-power behavior", error);
         }
@@ -535,9 +550,14 @@ public final class NativeRobot {
         if (motor == null) {
             return;
         }
+        double clipped = clip(power, -1.0, 1.0);
+        Double lastPower = lastPowers.get(motor);
+        if (lastPower != null && Math.abs(clipped - lastPower) <= POWER_WRITE_EPSILON) {
+            return;
+        }
         try {
-            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
-            motor.setPower(clip(power, -1.0, 1.0));
+            motor.setPower(clipped);
+            lastPowers.put(motor, clipped);
         } catch (RuntimeException error) {
             reportAdapterError(key, error);
         }
@@ -548,19 +568,29 @@ public final class NativeRobot {
             return;
         }
         try {
-            motor.setZeroPowerBehavior(brake
-                    ? DcMotor.ZeroPowerBehavior.BRAKE : DcMotor.ZeroPowerBehavior.FLOAT);
+            DcMotor.ZeroPowerBehavior behavior = brake
+                    ? DcMotor.ZeroPowerBehavior.BRAKE : DcMotor.ZeroPowerBehavior.FLOAT;
+            if (lastZeroPowerBehaviors.get(motor) != behavior) {
+                motor.setZeroPowerBehavior(behavior);
+                lastZeroPowerBehaviors.put(motor, behavior);
+            }
+            DcMotor.RunMode mode = rpm == 0.0
+                    ? DcMotor.RunMode.RUN_WITHOUT_ENCODER : DcMotor.RunMode.RUN_USING_ENCODER;
+            if (lastRunModes.get(motor) != mode) {
+                motor.setMode(mode);
+                lastRunModes.put(motor, mode);
+            }
             if (rpm == 0.0) {
-                motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
-                motor.setPower(0.0);
+                writePower(key, motor, 0.0);
             } else {
-                motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+                lastPowers.remove(motor);
                 motor.setVelocity(rpm * FLYWHEEL_ENCODER_CPR / 60.0);
             }
         } catch (RuntimeException error) {
             reportAdapterError(key, error);
             try {
                 motor.setPower(0.0);
+                lastPowers.put(motor, 0.0);
             } catch (RuntimeException stopError) {
                 reportAdapterError(key + " emergency stop", stopError);
             }

@@ -10,7 +10,8 @@ pub const BR_REVERSED: bool = false;
 /// Mixes forward, right-strafe, and clockwise-turn intent into FL, FR, BL, BR.
 ///
 /// The normalizer is `max(|forward| + |strafe| + |turn|, 1)`, exactly as in
-/// the proven teleop scheme. Inputs outside the documented `[-1, 1]` range
+/// the hardware-tested Macaroni `DrivetrainFreshies` scheme. Inputs outside the
+/// documented `[-1, 1]` range
 /// are normalized rather than clamped individually.
 pub fn mix(forward: f64, strafe: f64, turn: f64) -> [f64; 4] {
     let magnitude = forward.abs() + strafe.abs() + turn.abs();
@@ -69,7 +70,7 @@ pub fn summary() -> Vec<(&'static str, String)> {
 mod tests {
     use super::*;
 
-    fn jj_mix(forward: f64, strafe: f64, turn: f64) -> [f64; 4] {
+    fn macaroni_mix(forward: f64, strafe: f64, turn: f64) -> [f64; 4] {
         let denominator = (forward.abs() + strafe.abs() + turn.abs()).max(1.0);
         [
             (forward + strafe + turn) / denominator,
@@ -80,12 +81,12 @@ mod tests {
     }
 
     #[test]
-    fn mixing_reproduces_the_proven_jj_scheme_exactly() {
+    fn mixing_reproduces_the_proven_macaroni_scheme_exactly() {
         for forward in [-1.0, -0.3, 0.0, 0.7, 1.0] {
             for strafe in [-1.0, -0.3, 0.0, 0.7, 1.0] {
                 for turn in [-1.0, -0.3, 0.0, 0.7, 1.0] {
                     let actual = mix(forward, strafe, turn);
-                    let expected = jj_mix(forward, strafe, turn);
+                    let expected = macaroni_mix(forward, strafe, turn);
                     for wheel in 0..4 {
                         assert!(
                             (actual[wheel] - expected[wheel]).abs() <= 1e-9,

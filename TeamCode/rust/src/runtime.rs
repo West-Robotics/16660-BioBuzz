@@ -1554,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn teleop_uses_jj_open_loop_powers_in_motor_order() {
+    fn teleop_uses_macaroni_open_loop_powers_in_motor_order() {
         let powers = Runtime::teleop_drive_powers(DriveCommand {
             forward: 0.8,
             strafe: 0.3,
@@ -1568,7 +1568,7 @@ mod tests {
     }
 
     #[test]
-    fn teleop_full_stick_inputs_match_jj_test_opmode() {
+    fn teleop_full_stick_inputs_match_macaroni_teleop() {
         let powers = Runtime::teleop_drive_powers(DriveCommand {
             forward: 1.0,
             strafe: 1.0,
@@ -2110,6 +2110,27 @@ mod tests {
             .run(&Batch::parse(&input().finish()).unwrap())
             .unwrap();
         assert_eq!(runtime.last_battery_volts, 11.7);
+    }
+
+    #[test]
+    fn dead_wheel_localization_does_not_require_drive_encoder_reads() {
+        let mut input = BatchBuilder::new();
+        input.add_bool("hw.drive", true);
+        input.add_bool("hw.imu", true);
+        input.add_bool("hw.deadWheels", true);
+        input.add_f64("imu.yaw", 0.0).unwrap();
+        input.add_f64("imu.pitch", 0.0).unwrap();
+        input.add_f64("imu.roll", 0.0).unwrap();
+        for wheel in ["par0", "par1", "perp"] {
+            input.add_i64(&format!("dw.{wheel}"), 0);
+            input.add_i64(&format!("dwv.{wheel}"), 0);
+        }
+        let batch = Batch::parse(&input.finish()).unwrap();
+        let probe = hardware(&batch).unwrap();
+        assert!(matches!(
+            localizer_input(&batch, &probe, 1_000_000_000).unwrap(),
+            Some(LocalizerInput::DeadWheel(_))
+        ));
     }
 
     #[test]

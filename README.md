@@ -569,7 +569,7 @@ Configure Robot**. This is separate from the code — the code asks for devices
 
 | Device | Name in the config | Where | Notes |
 |--------|-------------------|-------|-------|
-| Drive motors | `frontleft`, `frontright`, `backleft`, `backright` | Control Hub 0–3 | 4× goBILDA 5203-2402-0019, 312 RPM; JJ's `frontLeft`, `frontRight`, `backLeft`, `backRight` aliases also work |
+| Drive motors | `frontleft`, `frontright`, `backleft`, `backright` | Control Hub 0–3 | 4× goBILDA 5203-2402-0019, 312 RPM; Macaroni's `frontLeft`, `frontRight`, `backLeft`, `backRight` aliases also work |
 | Flywheels | `flywheelleft`, `flywheelright` | Expansion Hub 1–2 | 6000 RPM |
 | Intake | `intake` | Expansion Hub 0 | 5202 series |
 | Loader | `loader` (servo) | Control Hub servo port 0 | Continuous rotation |
@@ -631,9 +631,9 @@ pub const BL_REVERSED: bool = true;   // backleft / backLeft
 pub const BR_REVERSED: bool = false;  // backright / backRight
 ```
 
-This robot uses rear-motor directions opposite JJ's `TestTeleOP`: BL is
-`REVERSE` and BR is `FORWARD`. The manual stick mapping is unchanged: left Y is
-forward/back, left X is strafe, and right X is rotation.
+These directions match the hardware-tested Macaroni `DrivetrainFreshies`:
+FL `FORWARD`, FR `REVERSE`, BL `REVERSE`, and BR `FORWARD`. Its mixer also uses
+left Y for forward/back, left X for strafe, and right X for rotation.
 
 ### Verify the physical drivetrain
 
@@ -644,6 +644,19 @@ relative to the front pair. Do not infer direction from motor position alone.
 After any direction change, lift the drive wheels off the ground and run
 **Wheel Direction Test**. D-pad UP must drive straight forward; then verify
 left-stick strafe and right-stick rotation separately.
+
+### Manual TeleOp I/O
+
+Normal **BioBuzz TeleOp** uses dead-wheel localization when all three dead
+wheels are configured and does not read the four redundant drive-motor
+encoders. If a dead wheel is missing, drive encoders remain available as the
+localization fallback. Diagnostics, SelfPlay, and autonomous keep their sensor
+behavior.
+
+The Java adapter configures motor mode and direction once. Like Macaroni's
+`motorSetup`, it writes power only when the requested output differs from the
+last written value by more than `0.0005`; flywheel mode and zero-power behavior
+are also changed only when necessary.
 
 ### How to fix a wrong wheel
 
@@ -1445,7 +1458,7 @@ behaviour of the robot from your laptop:
 ## 11.3 The Y-button drive scheme
 
 The **raw-stick** mode uses exactly the mixing and polarity from
-`TeamCode/rust/src/driveconfig.rs` — the same proven scheme the pushbot robot uses. Both modes
+`TeamCode/rust/src/driveconfig.rs` — the same hardware-tested scheme as Macaroni's `DrivetrainFreshies`. Both modes
 read the same table, so they can never disagree about which way the robot
 faces.
 
@@ -1752,7 +1765,7 @@ code runs.
     │       ├── runtime.rs              # OpMode factory, sensor ingestion, subsystem composition
     │       ├── diagnostic_runtime.rs   # Small diagnostic OpMode dispatch
     │       ├── globals.rs              # Hardware names and shared tunables
-    │       ├── driveconfig.rs          # JJ motor polarity and direct mecanum mixing
+    │       ├── driveconfig.rs          # Macaroni motor polarity and direct mecanum mixing
     │       ├── drivetrain_spec.rs      # Physical measurements → derived constants
     │       ├── motors.rs               # Intake, flywheels, loader, shot detection
     │       ├── hardware.rs             # Hardware reports, intake jam and tilt guards
@@ -1864,7 +1877,7 @@ Most robot tests are pure Rust and run on the development computer without a
 Control Hub. Java adapter JVM tests live under `TeamCode/src/test/`.
 
 The tests in `driveconfig.rs` are the ones to read first for drivetrain work:
-they assert the JJ mixing matrix and this robot's configured polarity. The
+they assert the hardware-tested Macaroni mixing matrix and this robot's configured polarity. The
 TeleOp tests in `runtime.rs` also check conversion into the Java adapter's
 FL/BL/BR/FR motor order.
 

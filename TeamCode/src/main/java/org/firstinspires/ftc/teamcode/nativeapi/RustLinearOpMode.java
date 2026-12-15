@@ -25,7 +25,7 @@ public class RustLinearOpMode extends LinearOpMode {
             if (handle == 0L) {
                 throw new IllegalStateException("Native engine returned handle zero");
             }
-            robot = new NativeRobot(hardwareMap, gamepad1);
+            robot = new NativeRobot(hardwareMap, gamepad1, opModeDisplayName);
             vision = new NativeVision(hardwareMap, handle, usesVision(opModeDisplayName));
 
             boolean done = false;
