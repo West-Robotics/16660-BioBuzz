@@ -197,8 +197,8 @@ Everything else is a test or diagnostic.
 | **X / Square** (hold) | Reverse intake | Eject a ball; release to restore the intake toggle |
 | **RB / R1** | Loader cycle | Fire one ball with the existing stroke/retract cycle |
 | **RT / R2** | Flywheel speed | Analog 0–3000 RPM; release to stop |
-| **LB / L1** (hold) | Ball capture assist | Adds forward/strafe guidance toward the nearest ball |
-| **Y** | Drive scheme | Switches between normal and raw-stick driving |
+| **LB / L1** (hold) | Ball capture assist | In assisted mode, adds forward/strafe guidance toward the nearest ball |
+| **Y** | Drive scheme | Starts in direct raw-stick driving; press to toggle assisted driving |
 | **D-pad ↑** | Camera preview | Resume/pause full preview; pause for maximum FPS |
 | **D-pad ←/→** | (during INIT) | Red / Blue alliance |
 
@@ -1505,34 +1505,37 @@ behaviour of the robot from your laptop:
 | Left stick Y | Forward / back |
 | Left stick X | Strafe left / right |
 | Right stick X | Turn |
-| **Y** | Toggle drive scheme (normal ↔ raw-stick) |
-| **Left stick button** | Toggle field-centric driving |
-| **Right stick button** | Toggle pose hold |
+| **Y** | Toggle direct raw-stick ↔ assisted driving (raw-stick is the default) |
+| **Left stick button** | Toggle field-centric driving in assisted mode |
+| **Right stick button** | Toggle pose hold in assisted mode |
 | **A / Cross** | Toggle forward intake |
 | **X / Square** (hold) | Reverse intake; release to restore the forward-intake toggle |
 | **RB / R1** | Run one loader stroke/retract cycle (rising edge; does not require flywheel AT SPEED) |
 | **RT / R2** (hold) | Analog flywheel speed, 0–3000 RPM; release to stop |
-| **LB / L1** (hold) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
+| **LB / L1** (hold, assisted mode) | Ball capture assist — pursue the nearest acceptably certain live/predicted ball; live-only without pose |
 | **D-pad ↑** | Resume/pause full camera preview; pause for maximum FPS |
 | **D-pad ←/→** (during INIT) | Select RED / BLUE alliance |
 
-## 11.2 The three drive modes
+## 11.2 Direct and assisted driving
 
-| Mode | What it does | When |
-|------|--------------|------|
-| **Robot-centric** (default) | Sticks move the robot relative to itself | Normal driving |
-| **Field-centric** (L-stick button) | Push forward = drive away from you, always | Precise driving toward a goal |
-| **Pose hold** (R-stick button) | When the sticks are centred, the robot holds its spot | Staying put |
+**Direct raw-stick driving is the default.** The left stick always controls
+forward/back and strafe, and right-stick X always controls rotation. Automatic
+field-centric, capture, anchor, dodge, pin-escape, and pose-hold corrections
+cannot modify these commands. The tilt safety stop remains active.
+
+Press **Y** to opt into assisted driving. In that mode:
+
+| Mode | What it does |
+|------|--------------|
+| **Robot-centric** (default) | Sticks move the robot relative to itself |
+| **Field-centric** (L-stick button) | Push forward = drive away from you, always |
+| **Pose hold** (R-stick button) | When the sticks are centred, the robot holds its spot |
 
 ## 11.3 The Y-button drive scheme
 
-The **raw-stick** mode uses exactly the mixing and polarity from
-`TeamCode/rust/src/driveconfig.rs` — the same hardware-tested scheme as Macaroni's `DrivetrainFreshies`. Both modes
-read the same table, so they can never disagree about which way the robot
-faces.
-
-Use raw-stick mode if the normal mode feels sluggish or the assists fight
-you.
+Both schemes use exactly the mixing and polarity from
+`TeamCode/rust/src/driveconfig.rs` — the same hardware-tested scheme as Macaroni's `DrivetrainFreshies`. Press Y again
+to return to direct raw-stick driving if the assists feel sluggish or fight you.
 
 ## 11.4 Assists
 
@@ -2029,7 +2032,8 @@ PERP_X_CM =  -1.0; PERP_Y_CM = 21.0; PERP_REVERSED = false
 
 ```kotlin
 DRIVE_MOTOR_MAX_RPM      = 312.0     // from DrivetrainSpec
-FLYWHEEL_MOTOR_MAX_RPM   = 6000.0
+FLYWHEEL_MOTOR_MAX_RPM   = 6000.0     // calibration/diagnostic ceiling
+FLYWHEEL_OPERATING_MAX_RPM = 3000.0   // TeleOp, SelfPlay and autonomous cap
 FLYWHEEL_MOTOR_ENCODER_CPR = 28.0
 FLYWHEEL_PRIME_RPM       = 2000.0
 FLYWHEEL_SPEED_TOLERANCE_RPM = 150.0

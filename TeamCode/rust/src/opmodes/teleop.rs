@@ -539,7 +539,7 @@ impl BioBuzzTeleOp {
             escape_start_pose: None,
             pin_timer_nanos: 0,
             last_escape_nanos: 0,
-            raw_stick_drive: false,
+            raw_stick_drive: true,
             field_centric: globals::TELEOP_FIELD_CENTRIC_DEFAULT,
             pose_hold: globals::TELEOP_POSE_HOLD_DEFAULT,
             still_pose: None,
@@ -725,7 +725,7 @@ impl BioBuzzTeleOp {
         output.overlay_target = input.hive_target.clone();
 
         let mut drive = raw;
-        if self.field_centric {
+        if !self.raw_stick_drive && self.field_centric {
             if let Some(current) = pose {
                 let (sin, cos) = current.heading_rad.sin_cos();
                 drive.forward = raw.forward * cos - raw.strafe * sin;
@@ -733,7 +733,7 @@ impl BioBuzzTeleOp {
             }
         }
         let shooting_rpm = if input.flywheel.any_motor() {
-            coerce(pad.right_trigger, 0.0, 1.0) * globals::FLYWHEEL_TELEOP_MAX_RPM
+            coerce(pad.right_trigger, 0.0, 1.0) * globals::FLYWHEEL_OPERATING_MAX_RPM
         } else {
             0.0
         };
@@ -808,7 +808,7 @@ impl BioBuzzTeleOp {
             }
         }
 
-        if pad.left_bumper && input.hardware.vision() {
+        if !self.raw_stick_drive && pad.left_bumper && input.hardware.vision() {
             let mut target_distance = None;
             let mut target_bearing = 0.0;
             let mut power_cap = HiveScoringConfig::ASSIST_MAX_POWER;
@@ -870,9 +870,12 @@ impl BioBuzzTeleOp {
             .map(|local| local.is_being_pushed)
             .unwrap_or(false);
         let manual_anchor = globals::ANCHOR_ENGAGE_GAMEPAD && pad.left_bumper && pad.right_bumper;
-        let anchor_requested = !self.intervention_lockout.tripped && (pushed || manual_anchor);
-        let anchor_allowed = self.anchor_budget.allowed(anchor_requested, now);
-        let anchor_paused = (pushed || manual_anchor) && !anchor_allowed;
+        let anchor_requested = !self.raw_stick_drive
+            && !self.intervention_lockout.tripped
+            && (pushed || manual_anchor);
+        let anchor_allowed =
+            !self.raw_stick_drive && self.anchor_budget.allowed(anchor_requested, now);
+        let anchor_paused = !self.raw_stick_drive && (pushed || manual_anchor) && !anchor_allowed;
         if anchor_paused {
             self.intervention_lockout.trip();
         }
@@ -917,7 +920,7 @@ impl BioBuzzTeleOp {
         }
 
         let opponents = world.opponents();
-        if globals::DODGE_ENABLED && !tipping && !pushed {
+        if !self.raw_stick_drive && globals::DODGE_ENABLED && !tipping && !pushed {
             for opponent in opponents
                 .iter()
                 .filter(|track| track.age_sec(now) <= globals::DODGE_LOOKAHEAD_SEC)
@@ -963,7 +966,7 @@ impl BioBuzzTeleOp {
             }
         }
 
-        if globals::PIN_DETECTION_ENABLED {
+        if !self.raw_stick_drive && globals::PIN_DETECTION_ENABLED {
             if let Some(local) = input.localization.as_ref() {
                 if !tipping {
                     let commanded_speed = local
@@ -1366,7 +1369,9 @@ impl BioBuzzTeleOp {
         }
         lines.push(Telemetry::text(
             "Assists",
-            if !input.hardware.vision() {
+            if self.raw_stick_drive {
+                "OFF (Y enables assists)".to_owned()
+            } else if !input.hardware.vision() {
                 "OFF (manual only)".to_owned()
             } else if input.gamepad1.left_bumper {
                 "CAPTURE".to_owned()
@@ -1378,7 +1383,7 @@ impl BioBuzzTeleOp {
             lines.push(Telemetry::text(
                 "Drive mode",
                 if self.raw_stick_drive {
-                    "RAW STICK | Y toggles".to_owned()
+                    "RAW STICK (default) | Y = assists".to_owned()
                 } else {
                     format!(
                         "{}{} | LStkBtn toggles | RStkBtn hold {} | Y = raw",
@@ -1974,12 +1979,11 @@ mod tests {
     }
 
     #[test]
-    fn raw_drive_mode_uses_sticks_but_tilt_is_the_final_gate() {
+    fn default_raw_drive_uses_sticks_but_tilt_is_the_final_gate() {
         let mut op = started();
         let mut world = TestWorld::default();
         let mut shot = TestShot(3_000.0);
         let mut input = full_input();
-        input.gamepad1.y = true;
         input.gamepad1.left_stick_y = -0.8;
         input.gamepad1.left_stick_x = 0.3;
         input.gamepad1.right_stick_x = -0.2;
@@ -2003,7 +2007,7 @@ mod tests {
     }
 
     #[test]
-    fn close_opponent_emergency_zeroes_drive() {
+    fn raw_drive_is_default_and_y_enables_close_opponent_protection() {
         let mut op = started();
         let mut world = TestWorld::default();
         world.opponents.push(TrackedObject {
@@ -2023,7 +2027,14 @@ mod tests {
         let mut input = full_input();
         input.gamepad1.left_stick_y = -1.0;
         let output = op.update(&input, &mut world, &mut shot);
-        assert_eq!(output.drive, DriveCommand::ZERO);
+        assert!(op.raw_stick_drive());
+        assert_eq!(output.drive.forward, 1.0);
+
+        input.now_nanos += 20_000_000;
+        input.gamepad1.y = true;
+        let assisted = op.update(&input, &mut world, &mut shot);
+        assert!(!op.raw_stick_drive());
+        assert_eq!(assisted.drive, DriveCommand::ZERO);
     }
 
     #[test]
@@ -2381,6 +2392,7 @@ pub mod self_play {
             let heading = input.pose.heading_rad;
             let mut output = SelfPlayOutput {
                 update_flywheel: true,
+                stop_flywheel: true,
                 publish_overlay: true,
                 overlay_target: input.hive_target.clone(),
                 ..SelfPlayOutput::default()
@@ -2451,6 +2463,10 @@ pub mod self_play {
             let started_stroke = self.execute(input, world, shot, &decision, &mut output);
             if !started_stroke {
                 self.advance_fire(input, &mut output);
+            }
+            if self.fire_state != FireState::Idle {
+                output.stop_flywheel = false;
+                output.flywheel_rpm = Some(self.commanded_rpm);
             }
             if now.wrapping_sub(self.last_state_log_nanos)
                 > (1e9 / globals::BLACKBOX_STATE_LOG_HZ) as i64
@@ -2625,16 +2641,6 @@ pub mod self_play {
                 PlannerAction::GoScore => {
                     output.intake = IntakeCommand::StopAndResetJamGuard;
                     let target = input.hive_target.as_ref();
-                    let base_rpm = target
-                        .map(|target| self.shooter.rpm_for_distance(target.distance_cm))
-                        .unwrap_or(globals::FLYWHEEL_MOTOR_MAX_RPM);
-                    let rpm = shot.adjust_rpm(
-                        base_rpm,
-                        target.map(|target| target.distance_cm).unwrap_or(0.0),
-                        "selfplay",
-                    );
-                    output.flywheel_rpm = Some(rpm);
-                    self.commanded_rpm = rpm;
                     if let Some(target) = target {
                         let (forward, turn) = hive_scoring::range_correction(Some(target));
                         output.drive = DriveVelocity {
@@ -2643,24 +2649,34 @@ pub mod self_play {
                             turn_ccw: turn,
                         };
                         let aligned = hive_scoring::zone_of(Some(target)) == ScoringZone::Aligned;
-                        if aligned
-                            && input.flywheel.at_speed(rpm)
-                            && self.fire_state == FireState::Idle
-                            && self.balls_held > 0
-                            && input.loader.phase == LoaderPhase::Home
-                            && !input.loader.busy
-                        {
-                            output.loader = LoaderCommand::Stroke;
-                            self.fire_state = FireState::Stroking;
-                            started_stroke = true;
-                            output.events.push(BlackBoxRecord::new(
-                                "fire_start",
-                                vec![
-                                    ("rpm", LogValue::Float(rpm)),
-                                    ("distanceCm", LogValue::Float(target.distance_cm)),
-                                    ("ballsHeld", LogValue::Integer(self.balls_held as i64)),
-                                ],
-                            ));
+                        if aligned {
+                            let base_rpm = self.shooter.rpm_for_distance(target.distance_cm);
+                            let rpm = shot
+                                .adjust_rpm(base_rpm, target.distance_cm, "selfplay")
+                                .clamp(0.0, globals::FLYWHEEL_OPERATING_MAX_RPM);
+                            self.commanded_rpm = rpm;
+                            if self.balls_held > 0 {
+                                output.stop_flywheel = false;
+                                output.flywheel_rpm = Some(rpm);
+                            }
+                            if input.flywheel.at_speed(rpm)
+                                && self.fire_state == FireState::Idle
+                                && self.balls_held > 0
+                                && input.loader.phase == LoaderPhase::Home
+                                && !input.loader.busy
+                            {
+                                output.loader = LoaderCommand::Stroke;
+                                self.fire_state = FireState::Stroking;
+                                started_stroke = true;
+                                output.events.push(BlackBoxRecord::new(
+                                    "fire_start",
+                                    vec![
+                                        ("rpm", LogValue::Float(rpm)),
+                                        ("distanceCm", LogValue::Float(target.distance_cm)),
+                                        ("ballsHeld", LogValue::Integer(self.balls_held as i64)),
+                                    ],
+                                ));
+                            }
                         }
                     } else if let Some((hive_x, hive_y)) = world.hive() {
                         output.drive = steer_to(hive_x, hive_y, px, py, heading, 0.6);
@@ -2721,11 +2737,6 @@ pub mod self_play {
                 PlannerAction::Park | PlannerAction::Hold => {
                     output.drive = DriveVelocity::ZERO;
                     output.intake = IntakeCommand::StopAndResetJamGuard;
-                    if decision.action == PlannerAction::Park {
-                        output.stop_flywheel = true;
-                    } else {
-                        output.flywheel_rpm = Some(globals::FLYWHEEL_PRIME_RPM);
-                    }
                 }
             }
             started_stroke
@@ -2947,6 +2958,13 @@ pub mod self_play {
             }
         }
 
+        struct HighShot;
+        impl ShotModel for HighShot {
+            fn adjust_rpm(&mut self, _rpm: f64, _distance_cm: f64, _source: &str) -> f64 {
+                6_000.0
+            }
+        }
+
         fn input() -> SelfPlayInput {
             SelfPlayInput {
                 now_nanos: 1_000_000_000,
@@ -3043,6 +3061,65 @@ pub mod self_play {
                     .iter()
                     .any(|event| event.name == "ball_collected")
             );
+        }
+
+        #[test]
+        fn selfplay_stays_off_while_travelling_and_holding() {
+            let input = input();
+            let mut op = running(&input);
+            op.balls_held = 1;
+            let mut world = World {
+                decision: PlannerDecision {
+                    action: PlannerAction::GoScore,
+                    ..PlannerDecision::default()
+                },
+                hive: Some((100.0, 0.0)),
+                ..World::default()
+            };
+            let mut shot = Shot;
+            let travelling = op.update(&input, &mut world, &mut shot);
+            assert!(travelling.stop_flywheel);
+            assert_eq!(travelling.flywheel_rpm, None);
+
+            let mut frame = input.clone();
+            frame.now_nanos += 600_000_000;
+            world.decision.action = PlannerAction::Hold;
+            let holding = op.update(&frame, &mut world, &mut shot);
+            assert!(holding.stop_flywheel);
+            assert_eq!(holding.flywheel_rpm, None);
+        }
+
+        #[test]
+        fn aligned_selfplay_shot_spins_at_the_operational_cap() {
+            let input = input();
+            let mut op = running(&input);
+            op.balls_held = 1;
+            let mut world = World {
+                decision: PlannerDecision {
+                    action: PlannerAction::GoScore,
+                    ..PlannerDecision::default()
+                },
+                ..World::default()
+            };
+            let mut frame = input.clone();
+            frame.hive_target = Some(HiveTarget {
+                distance_cm: 100.0,
+                bearing_deg: 0.0,
+                ..HiveTarget::default()
+            });
+            let mut shot = HighShot;
+            let spinning = op.update(&frame, &mut world, &mut shot);
+            assert!(!spinning.stop_flywheel);
+            assert_eq!(spinning.flywheel_rpm, Some(3_000.0));
+            assert_eq!(op.commanded_rpm, 3_000.0);
+            assert_eq!(spinning.loader, LoaderCommand::Hold);
+
+            frame.now_nanos += 600_000_000;
+            frame.flywheel.left_rpm = 3_000.0;
+            frame.flywheel.right_rpm = 3_000.0;
+            let firing = op.update(&frame, &mut world, &mut shot);
+            assert_eq!(firing.loader, LoaderCommand::Stroke);
+            assert_eq!(firing.flywheel_rpm, Some(3_000.0));
         }
 
         #[test]

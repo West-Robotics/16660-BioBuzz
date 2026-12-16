@@ -35,7 +35,7 @@ pub const DRIVE_MOTOR_ENCODER_CPR: f64 = drivetrain_spec::DRIVE_TICKS_PER_WHEEL_
 pub const FLYWHEEL_LEFT_REVERSED: bool = false;
 pub const FLYWHEEL_RIGHT_REVERSED: bool = true;
 pub const FLYWHEEL_MOTOR_MAX_RPM: f64 = 6000.0;
-pub const FLYWHEEL_TELEOP_MAX_RPM: f64 = 3000.0;
+pub const FLYWHEEL_OPERATING_MAX_RPM: f64 = 3000.0;
 pub const FLYWHEEL_MOTOR_ENCODER_CPR: f64 = 28.0;
 
 pub const INTAKE_MOTOR_MAX_RPM: f64 = 2500.0;

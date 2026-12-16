@@ -613,7 +613,8 @@ impl Runtime {
                     self.flywheel.reset_stall();
                 }
                 if let Some(rpm) = output.flywheel_rpm {
-                    self.flywheel.spin_to_rpm(rpm);
+                    self.flywheel
+                        .spin_to_rpm(rpm.clamp(0.0, globals::FLYWHEEL_OPERATING_MAX_RPM));
                 }
                 if output.stop_flywheel {
                     self.flywheel.stop_default();
@@ -655,7 +656,8 @@ impl Runtime {
                     self.flywheel.reset_stall();
                 }
                 if let Some(rpm) = output.flywheel_rpm {
-                    self.flywheel.spin_to_rpm(rpm);
+                    self.flywheel
+                        .spin_to_rpm(rpm.clamp(0.0, globals::FLYWHEEL_OPERATING_MAX_RPM));
                 }
                 if output.stop_flywheel {
                     self.flywheel.stop_default();
@@ -746,7 +748,8 @@ impl Runtime {
                     commands.intake_power = -1.0;
                 }
                 if let Some(rpm) = output.flywheel_rpm {
-                    self.flywheel.spin_to_rpm(rpm);
+                    self.flywheel
+                        .spin_to_rpm(rpm.clamp(0.0, globals::FLYWHEEL_OPERATING_MAX_RPM));
                 }
                 if output.stop_flywheel {
                     self.flywheel.stop_default();

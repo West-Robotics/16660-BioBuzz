@@ -1541,8 +1541,8 @@ impl BioBuzzAutonomous {
         output: AutoOutput,
     ) -> AutoOutput {
         // The next update has a fresh target and shot-model frame. Enter ALIGN
-        // with a sentinel deadline; update_align then performs the pre-spin and
-        // deadline setup using that fresh frame.
+        // with a sentinel deadline; update_align then sets the deadline using
+        // that fresh frame without spinning the flywheel.
         if self.inventory.is_empty() {
             self.after_cycle(now_nanos, self.last_pose, world, output)
         } else {
@@ -1556,7 +1556,7 @@ impl BioBuzzAutonomous {
         &mut self,
         input: &AutoInput,
         hive: &H,
-        shot: &mut S,
+        _shot: &mut S,
         mut output: AutoOutput,
     ) -> AutoOutput {
         self.phase = AutoPhase::Align;
@@ -1574,13 +1574,7 @@ impl BioBuzzAutonomous {
             "phase",
             &[("name", AutoLogValue::Text("3-align".to_owned()))],
         ));
-        output.flywheel_rpm = Some(
-            input
-                .hive_target
-                .as_ref()
-                .map(|target| shot.rpm_for_distance(target.distance_cm))
-                .unwrap_or(globals::FLYWHEEL_PRIME_RPM),
-        );
+        output.stop_flywheel = true;
         output
     }
 
@@ -1724,7 +1718,9 @@ impl BioBuzzAutonomous {
         }
         let target = fire_target.expect("checked above");
         let base_rpm = shot.rpm_for_distance(target.distance_cm);
-        let rpm = shot.adjust_rpm(base_rpm, target.distance_cm, input.battery_volts);
+        let rpm = shot
+            .adjust_rpm(base_rpm, target.distance_cm, input.battery_volts)
+            .clamp(0.0, globals::FLYWHEEL_OPERATING_MAX_RPM);
         output.flywheel_rpm = Some(rpm);
         if input.flywheel.frame.stalled {
             output.events.push(event(
@@ -2448,6 +2444,68 @@ mod tests {
         fn summary(&self) -> String {
             "test".to_owned()
         }
+    }
+
+    struct HighShot;
+
+    impl ShotModel for HighShot {
+        fn effective_max_range_cm(&mut self) -> f64 {
+            140.0
+        }
+
+        fn summary(&mut self) -> String {
+            "high test shot".to_owned()
+        }
+
+        fn rpm_for_distance(&mut self, _distance_cm: f64) -> f64 {
+            5_000.0
+        }
+
+        fn adjust_rpm(&mut self, _rpm: f64, _distance_cm: f64, _battery_volts: f64) -> f64 {
+            6_000.0
+        }
+    }
+
+    fn aligned_shot_input() -> AutoInput {
+        AutoInput {
+            now_nanos: 1_000_000_000,
+            hive_target: Some(HiveTarget {
+                distance_cm: 100.0,
+                bearing_deg: 0.0,
+                ..HiveTarget::default()
+            }),
+            ..AutoInput::default()
+        }
+    }
+
+    #[test]
+    fn alignment_stops_the_flywheel_instead_of_pre_spinning() {
+        let mut auto = BioBuzzAutonomous::new();
+        let output = auto.begin_align(
+            &aligned_shot_input(),
+            &CrateHiveModel,
+            &mut HighShot,
+            AutoOutput::default(),
+        );
+        assert!(output.stop_flywheel);
+        assert_eq!(output.flywheel_rpm, None);
+    }
+
+    #[test]
+    fn autonomous_fire_stores_the_clamped_operational_target() {
+        let mut auto = BioBuzzAutonomous::new();
+        auto.inventory.add_collected(1);
+        let mut world = TestWorld;
+        let output = auto.begin_fire(
+            &aligned_shot_input(),
+            &mut world,
+            &CrateHiveModel,
+            &mut HighShot,
+            AutoOutput::default(),
+        );
+        assert_eq!(output.flywheel_rpm, Some(3_000.0));
+        assert_eq!(auto.fire.as_ref().map(|fire| fire.rpm), Some(3_000.0));
+        assert_eq!(auto.phase(), AutoPhase::FireSpinUp);
     }
 
     #[test]
